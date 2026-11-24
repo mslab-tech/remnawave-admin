@@ -661,6 +661,171 @@ def build_cdn_personal_update_script(to_set: Dict[str, int], to_delete: Iterable
     return "\n".join(lines)
 
 
+# ── Drop: REJECT с RST вместо молчания (раздел 9 ТЗ) ──────────────
+#
+# Тихий drop (TC_ACT_SHOT) отбрасывает SYN от nginx к Xray молча, и nginx
+# ждёт proxy_connect_timeout. REJECT с tcp-reset на lo даёт ECONNREFUSED
+# сразу: nginx отвечает CDN ответом 502 без ожидания. Скрипты исполняются
+# через _run_shell — бинарниками хоста, в образе агента их нет.
+
+CDN_DROP_SET = "rws-cdn-drop"
+
+_DROP_RULE = ("-i lo -p tcp -m set --match-set rws-cdn-drop src,dst "
+              "-j REJECT --reject-with tcp-reset")
+
+
+def cdn_label_text(ip: str) -> Optional[str]:
+    """Текстовая форма метки для ipset/ip6tables: fd00:1::A:B:C:D."""
+    label = cdn_label_key(ip)
+    return str(ipaddress.IPv6Address(label)) if label is not None else None
+
+
+def _drop_tools(plain: bool) -> List[str]:
+    return ["ip6tables"] if plain else ["ipset", "ip6tables"]
+
+
+def _drop_need_lines(plain: bool) -> List[str]:
+    # Без бинарников хоста drop в режиме reject невозможен; молчаливого
+    # отката на DROP нет — панель должна увидеть ошибку
+    return [
+        f'command -v {tool} >/dev/null 2>&1 || {{ echo "ERROR=no ipset/ip6tables"; exit 1; }}'
+        for tool in _drop_tools(plain)
+    ]
+
+
+def _drop_pairs(pairs: Iterable[tuple]) -> List[tuple]:
+    """(текст метки, порт) — только проверенные адреса и числа из парсеров."""
+    out = []
+    for ip, port in sorted(set(pairs)):
+        label = cdn_label_text(ip)
+        if label is not None:
+            out.append((label, int(port)))
+    return out
+
+
+def _drop_rule_lines() -> List[str]:
+    """Правило REJECT первым в INPUT: ufw принимает весь lo раньше."""
+    return [
+        f'RULE="{_DROP_RULE}"',
+        "if ip6tables -C INPUT $RULE 2>/dev/null; then",
+        # После ufw reload правило может оказаться не первым — переставить
+        "  FIRST=$(ip6tables -S INPUT 2>/dev/null | sed -n '2p')",
+        '  case "$FIRST" in',
+        f"    *{CDN_DROP_SET}*) : ;;",
+        "    *) ip6tables -D INPUT $RULE && ip6tables -I INPUT 1 $RULE ;;",
+        "  esac",
+        "else",
+        "  ip6tables -I INPUT 1 $RULE",
+        "fi",
+    ]
+
+
+def _drop_plain_rule(label: str, port: int) -> str:
+    return (f"-i lo -s {label} -p tcp --dport {port} "
+            f"-j REJECT --reject-with tcp-reset")
+
+
+def build_cdn_drop_apply_script(pairs: Iterable[tuple], plain: bool = False) -> str:
+    """Поставить drop для пар (клиент, порт с action=drop) заново.
+
+    Идемпотентно: набор заменяется целиком через swap, правило проверяется
+    -C и при необходимости переставляется на первую позицию. Чужие правила
+    и наборы не трогаются.
+    """
+    lines = ["set -e", *_drop_need_lines(plain)]
+    if plain:
+        # Запасной вариант без ipset: правило на каждую пару (метка, порт).
+        # Только по явной настройке — на сотнях клиентов масштабируется плохо
+        lines += [
+            f"ip6tables -C INPUT {_drop_plain_rule(label, port)} 2>/dev/null || "
+            f"ip6tables -I INPUT 1 {_drop_plain_rule(label, port)}"
+            for label, port in _drop_pairs(pairs)
+        ]
+    else:
+        tmp = f"{CDN_DROP_SET}-tmp"
+        lines += [
+            f"ipset create {CDN_DROP_SET} hash:ip,port family inet6 -exist",
+            f"ipset create {tmp} hash:ip,port family inet6 -exist",
+            f"ipset flush {tmp}",
+        ]
+        lines += [
+            f"ipset add {tmp} {label},tcp:{port} -exist"
+            for label, port in _drop_pairs(pairs)
+        ]
+        lines += [
+            f"ipset swap {tmp} {CDN_DROP_SET}",
+            f"ipset destroy {tmp}",
+            *_drop_rule_lines(),
+        ]
+    lines.append('echo "ACTIVE=1"')
+    return "\n".join(lines)
+
+
+def build_cdn_drop_update_script(pairs_add: Iterable[tuple], pairs_del: Iterable[tuple],
+                                 plain: bool = False) -> str:
+    """Инкремент drop-части: add -exist / del -exist, правило остаётся первым."""
+    lines = ["set -e", *_drop_need_lines(plain)]
+    if plain:
+        lines += [
+            f"ip6tables -C INPUT {_drop_plain_rule(label, port)} 2>/dev/null || "
+            f"ip6tables -I INPUT 1 {_drop_plain_rule(label, port)}"
+            for label, port in _drop_pairs(pairs_add)
+        ]
+        lines += [
+            f"ip6tables -D INPUT {_drop_plain_rule(label, port)} 2>/dev/null || true"
+            for label, port in _drop_pairs(pairs_del)
+        ]
+    else:
+        lines += [
+            f"ipset add {CDN_DROP_SET} {label},tcp:{port} -exist"
+            for label, port in _drop_pairs(pairs_add)
+        ]
+        lines += [
+            f"ipset del {CDN_DROP_SET} {label},tcp:{port} -exist"
+            for label, port in _drop_pairs(pairs_del)
+        ]
+        lines += _drop_rule_lines()
+    lines.append('echo "UPDATED=1"')
+    return "\n".join(lines)
+
+
+def build_cdn_drop_disable_script(pairs: Iterable[tuple] = (), plain: bool = False) -> str:
+    """Снять drop: своё правило и свой набор. Отсутствие бинарников не мешает."""
+    lines = ["set -e"]
+    if plain:
+        lines += [
+            f"ip6tables -D INPUT {_drop_plain_rule(label, port)} 2>/dev/null || true"
+            for label, port in _drop_pairs(pairs)
+        ]
+    else:
+        lines += [
+            "if command -v ip6tables >/dev/null 2>&1; then "
+            f"ip6tables -D INPUT {_DROP_RULE} 2>/dev/null || true; fi",
+            "if command -v ipset >/dev/null 2>&1; then "
+            f"ipset destroy {CDN_DROP_SET} 2>/dev/null || true; fi",
+        ]
+    lines.append('echo "ACTIVE=0"')
+    return "\n".join(lines)
+
+
+def build_cdn_drop_ensure_script() -> str:
+    """Правило REJECT на первой позиции INPUT; no-op, если всё на месте.
+
+    ufw reload перестраивает цепочки и может отодвинуть наше правило ниже
+    своих — тогда RST перестаёт доходить до nginx. Вызывается периодически,
+    пока drop активен; без бинарников и набора тихо выходит.
+    """
+    lines = [
+        "set -e",
+        "command -v ipset >/dev/null 2>&1 || exit 0",
+        "command -v ip6tables >/dev/null 2>&1 || exit 0",
+        f"ipset list {CDN_DROP_SET} >/dev/null 2>&1 || exit 0",
+        *_drop_rule_lines(),
+        'echo "ENSURED=1"',
+    ]
+    return "\n".join(lines)
+
+
 #: Дамп карты штрафов; своя bpffs видна только контейнеру агента
 PENALTIES_DUMP = f"bpftool -j map dump pinned {PIN_DIR}/maps/rws_penalties"
 

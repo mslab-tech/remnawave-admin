@@ -305,6 +305,14 @@ class TestCdnPersonalUpdateScript:
     shaper.build_cdn_update_script({}, [], set(), set()),
     shaper.build_cdn_disable_script(),
     shaper.build_cdn_personal_update_script({"9.9.9.9": 512}, ["8.8.8.8"]),
+    shaper.build_cdn_drop_apply_script({("1.2.3.4", 4446), ("5.6.7.8", 4446)}),
+    shaper.build_cdn_drop_apply_script({("1.2.3.4", 4446)}, plain=True),
+    shaper.build_cdn_drop_update_script({("1.2.3.4", 4446)}, {("9.9.9.9", 4446)}),
+    shaper.build_cdn_drop_update_script({("1.2.3.4", 4446)}, {("9.9.9.9", 4446)}, plain=True),
+    shaper.build_cdn_drop_disable_script(),
+    shaper.build_cdn_drop_disable_script({("1.2.3.4", 4446)}, plain=True),
+    shaper.build_cdn_drop_ensure_script(),
+    CommandRunner._build_blocklist_script(["1.2.3.4/32"], ["2001:db8::1/128"], "reject"),
 ])
 def test_cdn_scripts_are_valid_posix_shell(script):
     """В контейнере агента скрипт исполняет /bin/sh — у Debian это dash."""
@@ -379,9 +387,10 @@ CDN_MSG = {
 }
 
 
-def cdn_runner(outputs=("ACTIVE=1", 0)):
+def cdn_runner(outputs=("ACTIVE=1", 0), drop_mode="reject", shell=("ACTIVE=1", 0)):
     r = CommandRunner.__new__(CommandRunner)
-    r._settings = MagicMock(host_mode=False, cdn_drop_mode="reject")
+    r._settings = MagicMock(host_mode=False, cdn_drop_mode=drop_mode,
+                            cdn_drop_plain_rules=False, block_action="drop")
     r._shaper_general = shaper.DISABLED
     r._shaper_personal = {}
     r._shaper_loaded = False
@@ -390,10 +399,17 @@ def cdn_runner(outputs=("ACTIVE=1", 0)):
     r._cdn_clients = set()
     r._cdn_loaded = False
     r._cdn_cleared = False
+    r._cdn_drop_pairs = set()
+    r._cdn_drop_applied = False
+    r._cdn_drop_cleaned = False
     if isinstance(outputs, list):
         r._run_hostnet = AsyncMock(side_effect=outputs)
     else:
         r._run_hostnet = AsyncMock(return_value=outputs)
+    if isinstance(shell, list):
+        r._run_shell = AsyncMock(side_effect=shell)
+    else:
+        r._run_shell = AsyncMock(return_value=shell)
     r._send = AsyncMock()
     return r
 
@@ -509,3 +525,205 @@ class TestCdnCommand:
         assert f"rws_personal key hex {_hex(shaper.cdn_label_key('9.9.9.9'))}" in lo_script
         # IPv6-записи на lo не транслируются
         assert lo_script.count("map update") == 1
+
+
+DROP_MSG = {
+    "type": "set_cdn_policy",
+    "command_id": "cdn_policy",
+    "rules": [{"port": 4444, "action": "shape", "rate_kbit": 1024},
+              {"port": 4446, "action": "drop"}],
+    "clients": ["1.2.3.4", "5.6.7.8"],
+}
+
+
+class TestCdnDropScripts:
+    PAIRS = {("1.2.3.4", 4446), ("5.6.7.8", 4446)}
+
+    def test_ipset_type_and_family(self):
+        script = shaper.build_cdn_drop_apply_script(self.PAIRS)
+        assert f"ipset create {shaper.CDN_DROP_SET} hash:ip,port family inet6 -exist" in script
+
+    def test_full_set_is_replaced_atomically(self):
+        lines = shaper.build_cdn_drop_apply_script(self.PAIRS).splitlines()
+        tmp = f"{shaper.CDN_DROP_SET}-tmp"
+        flush = next(i for i, line in enumerate(lines) if f"ipset flush {tmp}" in line)
+        swap = next(i for i, line in enumerate(lines) if f"ipset swap {tmp} " in line)
+        destroy = next(i for i, line in enumerate(lines) if f"ipset destroy {tmp}" in line)
+        adds = [i for i, line in enumerate(lines) if f"ipset add {tmp} " in line]
+        assert len(adds) == 2 and all(flush < i < swap < destroy for i in adds)
+
+    def test_elements_are_label_port_pairs(self):
+        script = shaper.build_cdn_drop_apply_script(self.PAIRS)
+        for ip in ("1.2.3.4", "5.6.7.8"):
+            label = shaper.cdn_label_text(ip)
+            assert f"ipset add {shaper.CDN_DROP_SET}-tmp {label},tcp:4446 -exist" in script
+
+    def test_rule_is_checked_and_sits_first(self):
+        script = shaper.build_cdn_drop_apply_script(self.PAIRS)
+        assert "ip6tables -C INPUT $RULE" in script
+        assert "ip6tables -I INPUT 1 $RULE" in script
+        assert "--match-set rws-cdn-drop src,dst -j REJECT --reject-with tcp-reset" in script
+        # ufw принимает весь lo раньше: после reload позицию проверяем и чиним
+        assert "ip6tables -S INPUT" in script and "sed -n '2p'" in script
+        assert "ip6tables -D INPUT $RULE && ip6tables -I INPUT 1 $RULE" in script
+
+    def test_disable_removes_the_rule_and_the_set(self):
+        script = shaper.build_cdn_drop_disable_script()
+        assert "ip6tables -D INPUT" in script
+        assert f"ipset destroy {shaper.CDN_DROP_SET}" in script
+
+    def test_foreign_rules_are_never_touched(self):
+        for script in (shaper.build_cdn_drop_apply_script(self.PAIRS),
+                       shaper.build_cdn_drop_update_script(self.PAIRS, set()),
+                       shaper.build_cdn_drop_disable_script()):
+            for line in script.splitlines():
+                if "ip6tables -D" in line or "ip6tables -C" in line or "ip6tables -I" in line:
+                    # Только своё: набор rws-cdn-drop, правило $RULE из него
+                    # или точное правило пары (метка, порт)
+                    assert ("rws-cdn-drop" in line or "fd00:1::" in line
+                            or "$RULE" in line)
+                assert "flush" not in line or "rws-cdn-drop-tmp" in line
+                assert "INPUT -j" not in line  # чужие цепочки не чистим
+
+    def test_update_uses_exist_flags(self):
+        added, removed = {("1.2.3.4", 4446)}, {("9.9.9.9", 4446)}
+        script = shaper.build_cdn_drop_update_script(added, removed)
+        label_add = shaper.cdn_label_text("1.2.3.4")
+        label_del = shaper.cdn_label_text("9.9.9.9")
+        assert f"ipset add {shaper.CDN_DROP_SET} {label_add},tcp:4446 -exist" in script
+        assert f"ipset del {shaper.CDN_DROP_SET} {label_del},tcp:4446 -exist" in script
+
+    def test_missing_tools_fail_loudly_on_apply_and_update(self):
+        for script in (shaper.build_cdn_drop_apply_script(self.PAIRS),
+                       shaper.build_cdn_drop_update_script(self.PAIRS, set())):
+            assert 'ERROR=no ipset/ip6tables' in script
+        # Снятие молча мирится с отсутствием бинарников
+        assert "ERROR=" not in shaper.build_cdn_drop_disable_script()
+
+    def test_ensure_repositions_without_side_effects(self):
+        script = shaper.build_cdn_drop_ensure_script()
+        assert "ipset list rws-cdn-drop" in script
+        assert "ip6tables -C INPUT $RULE" in script
+        assert "ip6tables -I INPUT 1 $RULE" in script
+        # Ничего не создаёт и не удаляет — только проверка и перестановка
+        assert "ipset create" not in script and "ipset destroy" not in script
+        assert "ipset add" not in script and "ipset del" not in script
+
+    def test_plain_mode_writes_a_rule_per_pair(self):
+        script = shaper.build_cdn_drop_apply_script(self.PAIRS, plain=True)
+        # ipset не используется (упоминание в тексте ошибки не в счёт)
+        assert not [line for line in script.splitlines()
+                    if line.strip().startswith("ipset ")]
+        for ip in ("1.2.3.4", "5.6.7.8"):
+            label = shaper.cdn_label_text(ip)
+            rule = (f"-i lo -s {label} -p tcp --dport 4446 "
+                    f"-j REJECT --reject-with tcp-reset")
+            assert f"ip6tables -C INPUT {rule}" in script
+            assert f"ip6tables -I INPUT 1 {rule}" in script
+
+    def test_plain_disable_removes_pair_rules(self):
+        script = shaper.build_cdn_drop_disable_script(self.PAIRS, plain=True)
+        for ip in ("1.2.3.4", "5.6.7.8"):
+            label = shaper.cdn_label_text(ip)
+            assert (f"ip6tables -D INPUT -i lo -s {label} -p tcp --dport 4446 "
+                    f"-j REJECT --reject-with tcp-reset") in script
+
+
+class TestCdnDropCommand:
+    @pytest.mark.asyncio
+    async def test_reject_mode_applies_drop_pairs_via_host_shell(self):
+        r = cdn_runner()
+        await r._set_cdn_policy(dict(DROP_MSG))
+
+        r._run_shell.assert_awaited_once()
+        script = r._run_shell.await_args.args[0]
+        assert "ipset create rws-cdn-drop" in script
+        # Пары только для drop-порта; shape-порт в набор не попадает
+        assert script.count("tcp:4446") == 2
+        assert "tcp:4444" not in script
+        reply = r._send.await_args.args[0]
+        assert reply["status"] == "completed"
+
+    @pytest.mark.asyncio
+    async def test_drop_failure_keeps_the_shaping_result(self):
+        """Сбой drop-части не ломает шейпинг: статус completed, заметка CDN-DROP:"""
+        r = cdn_runner(shell=("ERROR=no ipset/ip6tables", 1))
+        await r._set_cdn_policy(dict(DROP_MSG))
+
+        reply = r._send.await_args.args[0]
+        assert reply["status"] == "completed"
+        state = json.loads(reply["output"])
+        assert state["active"] is True
+        assert state["drop_error"] == "CDN-DROP: нет ipset/ip6tables"
+
+    @pytest.mark.asyncio
+    async def test_silent_mode_goes_to_bpf_and_skips_the_shell(self):
+        r = cdn_runner(drop_mode="silent")
+        r._cdn_drop_cleaned = True  # очистка остатков уже проходила
+        await r._set_cdn_policy(dict(DROP_MSG))
+
+        r._run_shell.assert_not_awaited()
+        bpf_script = r._run_hostnet.await_args.args[0]
+        drop = shaper.encode_cdn_rule("drop", 0)
+        assert f"rws_cdn_rules key hex {_hex(struct.pack('<H', 4446))} value hex {_hex(drop)}" in bpf_script
+
+    @pytest.mark.asyncio
+    async def test_first_silent_apply_cleans_reject_leftovers(self):
+        """Режим сменили на silent: остатки reject снимаются один раз."""
+        r = cdn_runner(drop_mode="silent")
+        await r._set_cdn_policy(dict(DROP_MSG))
+
+        r._run_shell.assert_awaited_once()
+        cleanup = r._run_shell.await_args.args[0]
+        assert "ipset destroy rws-cdn-drop" in cleanup
+
+    @pytest.mark.asyncio
+    async def test_empty_policy_removes_drop_once(self):
+        r = cdn_runner()
+        await r._set_cdn_policy(dict(DROP_MSG))
+        await r._set_cdn_policy({**DROP_MSG, "rules": [], "clients": []})
+
+        assert r._run_shell.await_count == 2
+        disable = r._run_shell.await_args.args[0]
+        assert "ipset destroy rws-cdn-drop" in disable
+
+    @pytest.mark.asyncio
+    async def test_new_client_is_added_incrementally(self):
+        r = cdn_runner()
+        await r._set_cdn_policy(dict(DROP_MSG))
+        changed = dict(DROP_MSG, clients=[*DROP_MSG["clients"], "9.9.9.9"])
+        await r._set_cdn_policy(changed)
+
+        assert r._run_shell.await_count == 2
+        update = r._run_shell.await_args.args[0]
+        label = shaper.cdn_label_text("9.9.9.9")
+        assert f"ipset add rws-cdn-drop {label},tcp:4446 -exist" in update
+        assert "ipset del" not in update
+
+
+class TestBlocklistReject:
+    V4 = ["1.2.3.4/32"]
+    V6 = ["2001:db8::1/128"]
+
+    def test_default_action_has_no_reject(self):
+        script = CommandRunner._build_blocklist_script(self.V4, self.V6)
+        assert "REJECT" not in script
+
+    def test_reject_comes_before_drop(self):
+        """Тихий DROP остаётся для остальных протоколов; TCP получает RST."""
+        script = CommandRunner._build_blocklist_script(self.V4, self.V6, "reject")
+        for line in script.splitlines():
+            assert "REJECT" not in line or "-p tcp" in line
+        # В ipset-ветке REJECT перед DROP (оба на позиции 1, REJECT позже вставлен)
+        ipset_reject = script.index("-m set --match-set remnawave-block src -j REJECT")
+        ipset_drop = script.index("-m set --match-set remnawave-block src -j DROP")
+        assert ipset_reject > ipset_drop
+        # В цепочке на адрес: REJECT той же строки стоит раньше DROP
+        for line in script.splitlines():
+            if "REMNAWAVE-BLOCK -s" in line and "REJECT" in line:
+                assert "-p tcp" in line
+        chain_reject = script.index("REMNAWAVE-BLOCK -s 1.2.3.4/32 -p tcp -j REJECT")
+        chain_drop = script.index("REMNAWAVE-BLOCK -s 1.2.3.4/32 -j DROP")
+        assert chain_reject < chain_drop
+        # IPv6 тоже
+        assert "ip6tables -A REMNAWAVE-BLOCK -s 2001:db8::1/128 -p tcp -j REJECT" in script

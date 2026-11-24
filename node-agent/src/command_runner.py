@@ -52,6 +52,12 @@ ALLOWED_COMMAND_TYPES = {
 }
 
 
+def _tail(output: str) -> str:
+    """Последняя непустая строка вывода скрипта — обычно она и есть причина."""
+    lines = [line for line in output.strip().splitlines() if line.strip()]
+    return lines[-1] if lines else "unknown error"
+
+
 def _is_ipv4(ip: str) -> bool:
     """Адрес — IPv4 (метки клиентов за CDN строятся только из него)."""
     import ipaddress
@@ -137,6 +143,14 @@ class CommandRunner:
         self._cdn_clients: set = set()
         self._cdn_loaded = False
         self._cdn_cleared = False
+        # Drop-часть (REJECT на lo): применённые пары (клиент, порт) и флаг,
+        # что ipset/правило стоят. Живёт отдельно от шейпинга: его сбой
+        # не ломает шейпинг и наоборот.
+        self._cdn_drop_pairs: set = set()
+        self._cdn_drop_applied = False
+        # Остатки drop прошлой жизни процесса сняты (или их не было) —
+        # разовая очистка не повторяется на каждый тик
+        self._cdn_drop_cleaned = False
 
     async def handle(self, msg: dict) -> None:
         """Route an incoming command message."""
@@ -309,7 +323,7 @@ class CommandRunner:
         if skipped:
             logger.warning("sync_blocked_ips: skipped %d invalid entries", skipped)
 
-        script = self._build_blocklist_script(v4, v6)
+        script = self._build_blocklist_script(v4, v6, self._settings.block_action)
         output, exit_code = await self._run_shell(script, timeout=120)
 
         if exit_code == 0:
@@ -448,6 +462,35 @@ class CommandRunner:
             except Exception as e:
                 logger.warning("Shaper penalties check failed: %s", e)
 
+    async def watch_cdn_drop(self, shutdown_event: asyncio.Event, interval: int = 60) -> None:
+        """Правило REJECT должно оставаться первым в INPUT.
+
+        ufw reload перестраивает цепочки и отодвигает наше правило ниже
+        своих — RST перестаёт доходить до nginx. Пока drop активен, раз в
+        минуту проверяем позицию и при необходимости переставляем.
+        """
+        from . import shaper
+
+        while not shutdown_event.is_set():
+            try:
+                await asyncio.wait_for(shutdown_event.wait(), timeout=interval)
+                return
+            except asyncio.TimeoutError:
+                pass
+            try:
+                if (self._settings.cdn_drop_mode != "reject"
+                        or not getattr(self, "_cdn_drop_pairs", None)):
+                    continue
+                output, exit_code = await self._run_shell(
+                    shaper.build_cdn_drop_ensure_script(), timeout=30,
+                )
+                if exit_code != 0:
+                    logger.warning(
+                        "CDN-DROP: ensure failed (exit=%d): %.300s", exit_code, output,
+                    )
+            except Exception as e:
+                logger.warning("CDN-DROP: ensure failed: %s", e)
+
     async def _shaper_apply(self) -> tuple:
         """Поставить программу заново или снять её, если лимитов не осталось."""
         from . import shaper
@@ -463,8 +506,14 @@ class CommandRunner:
         return output, exit_code
 
     @staticmethod
-    def _build_blocklist_script(v4: list, v6: list) -> str:
-        """Build a POSIX script that atomically replaces the node blocklist."""
+    def _build_blocklist_script(v4: list, v6: list, block_action: str = "drop") -> str:
+        """Build a POSIX script that atomically replaces the node blocklist.
+
+        block_action "reject": для TCP перед DROP вставляется REJECT с
+        tcp-reset — клиент получает отказ сразу, а не после таймаута.
+        UDP и ICMP остаются на DROP.
+        """
+        reject = block_action == "reject"
         lines = ["set -e"]
 
         # IPv4: ipset (atomic swap) with plain iptables-chain fallback
@@ -484,10 +533,29 @@ class CommandRunner:
             "  iptables -C FORWARD -m set --match-set remnawave-block src -j DROP 2>/dev/null"
             " || iptables -I FORWARD 1 -m set --match-set remnawave-block src -j DROP"
         )
+        if reject:
+            # REJECT позже вставки DROP на позицию 1 — оказывается перед ним
+            lines.append(
+                "  iptables -C INPUT -p tcp -m set --match-set remnawave-block src"
+                " -j REJECT --reject-with tcp-reset 2>/dev/null"
+                " || iptables -I INPUT 1 -p tcp -m set --match-set remnawave-block src"
+                " -j REJECT --reject-with tcp-reset"
+            )
+            lines.append(
+                "  iptables -C FORWARD -p tcp -m set --match-set remnawave-block src"
+                " -j REJECT --reject-with tcp-reset 2>/dev/null"
+                " || iptables -I FORWARD 1 -p tcp -m set --match-set remnawave-block src"
+                " -j REJECT --reject-with tcp-reset"
+            )
         lines.append("else")
         lines.append("  iptables -N REMNAWAVE-BLOCK 2>/dev/null || true")
         lines.append("  iptables -F REMNAWAVE-BLOCK")
         for ip in v4:
+            if reject:
+                lines.append(
+                    f"  iptables -A REMNAWAVE-BLOCK -s {ip} -p tcp"
+                    " -j REJECT --reject-with tcp-reset"
+                )
             lines.append(f"  iptables -A REMNAWAVE-BLOCK -s {ip} -j DROP")
         lines.append(
             "  iptables -C INPUT -j REMNAWAVE-BLOCK 2>/dev/null"
@@ -504,6 +572,11 @@ class CommandRunner:
         lines.append("  ip6tables -N REMNAWAVE-BLOCK 2>/dev/null || true")
         lines.append("  ip6tables -F REMNAWAVE-BLOCK")
         for ip in v6:
+            if reject:
+                lines.append(
+                    f"  ip6tables -A REMNAWAVE-BLOCK -s {ip} -p tcp"
+                    " -j REJECT --reject-with tcp-reset"
+                )
             lines.append(f"  ip6tables -A REMNAWAVE-BLOCK -s {ip} -j DROP")
         lines.append(
             "  ip6tables -C INPUT -j REMNAWAVE-BLOCK 2>/dev/null"
@@ -738,7 +811,7 @@ class CommandRunner:
                     self._cdn_rules, self._cdn_clients = dict(rules), set(clients)
                 else:
                     self._cdn_loaded = False
-                return output, exit_code
+                return await self._finish_cdn_apply(rules, clients, output, exit_code)
             # Пинов нет (агент перезапускался) — полная установка
 
         script = shaper.build_cdn_apply_script(rules, clients, self._cdn_personal(), drop_mode)
@@ -749,7 +822,81 @@ class CommandRunner:
             self._cdn_cleared = False
         else:
             self._cdn_loaded = False
+        return await self._finish_cdn_apply(rules, clients, output, exit_code)
+
+    async def _finish_cdn_apply(self, rules: Dict[int, tuple], clients: set,
+                                output: str, exit_code: int) -> tuple:
+        """Drop-часть после шейпинга. Её сбой не ломает шейпинг: заметка с
+        префиксом CDN-DROP: уходит в вывод command_result, статус не меняется.
+        """
+        from . import shaper
+
+        if exit_code != 0:
+            return output, exit_code
+        if self._settings.cdn_drop_mode == "reject":
+            note = await self._apply_cdn_drop(self._drop_pairs(rules, clients))
+            # Полный swap заменяет любые остатки прошлой жизни процесса
+            self._cdn_drop_cleaned = True
+            if note:
+                output = (output + f"\n{note}").strip()
+        elif not self._cdn_drop_cleaned:
+            # Режим сменили на silent: остатки reject прошлого процесса
+            # снимаем один раз, иначе RST будет бить и шейпимых клиентов
+            self._cdn_drop_cleaned = True
+            await self._run_shell(shaper.build_cdn_drop_disable_script(), timeout=60)
         return output, exit_code
+
+    @staticmethod
+    def _drop_pairs(rules: Dict[int, tuple], clients: set) -> set:
+        """Пары (клиент, порт) с action=drop — элементы ipset rws-cdn-drop."""
+        return {
+            (ip, port)
+            for port, (action, _rate) in rules.items() if action == "drop"
+            for ip in clients
+        }
+
+    async def _apply_cdn_drop(self, pairs: set) -> str:
+        """Применить drop-часть (REJECT на lo). Бинарники — хоста (_run_shell).
+
+        Возвращает "" при успехе или заметку с префиксом CDN-DROP:.
+        Молчаливого отката на DROP нет: без ipset/ip6tables клиентский пинг
+        снова будет висеть до таймаута — это надо чинить, а не прятать.
+        """
+        from . import shaper
+
+        plain = self._settings.cdn_drop_plain_rules
+        prev = self._cdn_drop_pairs
+        if not pairs:
+            if not self._cdn_drop_applied:
+                return ""
+            out, rc = await self._run_shell(
+                shaper.build_cdn_drop_disable_script(prev, plain), timeout=60,
+            )
+            if rc == 0:
+                self._cdn_drop_pairs = set()
+                self._cdn_drop_applied = False
+                return ""
+            logger.error("CDN-DROP: disable failed (exit=%d): %.500s", rc, out)
+            return f"CDN-DROP: disable failed: {_tail(out)}"
+
+        if not self._cdn_drop_applied:
+            script = shaper.build_cdn_drop_apply_script(pairs, plain)
+        elif pairs == prev:
+            return ""
+        else:
+            script = shaper.build_cdn_drop_update_script(pairs - prev, prev - pairs, plain)
+        out, rc = await self._run_shell(script, timeout=180)
+        if rc == 0:
+            self._cdn_drop_pairs = set(pairs)
+            self._cdn_drop_applied = True
+            return ""
+        report = shaper.parse_report(out)
+        if report.get("ERROR") == "no ipset/ip6tables":
+            note = "CDN-DROP: нет ipset/ip6tables"
+        else:
+            note = f"CDN-DROP: {_tail(out)}"
+        logger.error("CDN-DROP: apply failed (exit=%d): %.500s", rc, out)
+        return note
 
     async def _set_cdn_policy(self, msg: dict) -> None:
         """Политика ограничений для клиентов за CDN на этой ноде.
@@ -783,6 +930,17 @@ class CommandRunner:
                     shaper.build_cdn_disable_script(), timeout=60,
                 )
                 if exit_code == 0:
+                    # Drop снимается тем же разовым снятием. Сначала остатки
+                    # прошлой жизни процесса, потом своё состояние; сбой
+                    # drop-части не отменяет снятие шейпинга
+                    if not self._cdn_drop_cleaned:
+                        self._cdn_drop_cleaned = True
+                        await self._run_shell(
+                            shaper.build_cdn_drop_disable_script(), timeout=60,
+                        )
+                    drop_note = await self._apply_cdn_drop(set())
+                    if drop_note:
+                        output = (output + f"\n{drop_note}").strip()
                     self._cdn_rules, self._cdn_clients = {}, set()
                     self._cdn_loaded = False
                     self._cdn_cleared = True
@@ -792,14 +950,15 @@ class CommandRunner:
         report = shaper.parse_report(output)
         error = report.get("ERROR")
         if exit_code != 0 and not error:
-            tail = [line for line in output.strip().splitlines() if line.strip()]
-            error = tail[-1] if tail else f"exit code {exit_code}"
+            error = _tail(output)
+        drop_notes = [line for line in output.splitlines() if line.startswith("CDN-DROP:")]
         state = {
             "active": exit_code == 0 and bool(self._cdn_rules and self._cdn_clients),
             "rules": len(self._cdn_rules),
             "clients": len(self._cdn_clients),
             "unchanged": report.get("UNCHANGED") == "1",
             "error": f"CDN: {error}" if error else None,
+            "drop_error": "; ".join(drop_notes) or None,
         }
 
         if exit_code == 0:
