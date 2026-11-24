@@ -2,7 +2,7 @@
 Конфигурация Node Agent.
 Переменные окружения или .env в папке node-agent.
 """
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -105,6 +105,17 @@ class Settings(BaseSettings):
 
     # Включение/выключение сбора торрент-событий
     torrent_detection_enabled: bool = True  # AGENT_TORRENT_DETECTION_ENABLED
+
+    # ── CDN-политика ──────────────────────────────────────────────
+    # Режим drop для клиентов за CDN: "reject" — REJECT с TCP RST на lo
+    # (nginx сразу получает ECONNREFUSED и отдаёт CDN ответ 502), "silent" —
+    # тихий TC_ACT_SHOT в eBPF. reject требует ipset и ip6tables на хосте.
+    cdn_drop_mode: Literal["reject", "silent"] = "reject"  # AGENT_CDN_DROP_MODE
+
+    # Действие блок-листа для TCP: "drop" — как раньше, порт молчит;
+    # "reject" — перед DROP вставляется REJECT с RST, клиент получает отказ
+    # сразу, а не после таймаута. UDP и ICMP остаются на DROP.
+    block_action: Literal["drop", "reject"] = "drop"  # AGENT_BLOCK_ACTION
 
     # ── nDPI ──────────────────────────────────────────────────
     # Второй источник правды про торренты: демон nDPId раздаёт вердикты

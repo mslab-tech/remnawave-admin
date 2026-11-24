@@ -6,13 +6,17 @@
     cd node-agent && python -m pytest
 """
 import ipaddress
+import json
 import shutil
 import struct
 import subprocess
 
+from unittest.mock import AsyncMock, MagicMock
+
 import pytest
 
 from src import shaper
+from src.command_runner import ALLOWED_COMMAND_TYPES, CommandRunner
 
 
 def _hex(data: bytes) -> str:
@@ -365,3 +369,143 @@ class TestClockModel:
     def test_invariants_keep_the_clock_within_the_horizon(self):
         ahead, waited = self.run(True)
         assert ahead <= 2 and waited <= 2
+
+
+CDN_MSG = {
+    "type": "set_cdn_policy",
+    "command_id": "cdn_policy",
+    "rules": [{"port": 4444, "action": "shape", "rate_kbit": 1024}],
+    "clients": ["1.2.3.4"],
+}
+
+
+def cdn_runner(outputs=("ACTIVE=1", 0)):
+    r = CommandRunner.__new__(CommandRunner)
+    r._settings = MagicMock(host_mode=False, cdn_drop_mode="reject")
+    r._shaper_general = shaper.DISABLED
+    r._shaper_personal = {}
+    r._shaper_loaded = False
+    r._shaper_state = None
+    r._cdn_rules = {}
+    r._cdn_clients = set()
+    r._cdn_loaded = False
+    r._cdn_cleared = False
+    if isinstance(outputs, list):
+        r._run_hostnet = AsyncMock(side_effect=outputs)
+    else:
+        r._run_hostnet = AsyncMock(return_value=outputs)
+    r._send = AsyncMock()
+    return r
+
+
+class TestCdnCommand:
+    def test_command_is_allowed(self):
+        assert "set_cdn_policy" in ALLOWED_COMMAND_TYPES
+
+    @pytest.mark.asyncio
+    async def test_apply_installs_and_answers_with_state(self):
+        r = cdn_runner()
+        await r._set_cdn_policy(dict(CDN_MSG))
+
+        script = r._run_hostnet.await_args.args[0]
+        assert "bpftool prog loadall" in script
+        assert "fd00:1::/64" in script
+        reply = r._send.await_args.args[0]
+        assert reply["status"] == "completed"
+        state = json.loads(reply["output"])
+        assert state["active"] is True and state["rules"] == 1 and state["clients"] == 1
+
+    @pytest.mark.asyncio
+    async def test_same_policy_does_nothing(self):
+        """Панель шлёт политику каждый тик; переустановка сбросила бы
+        состояния клиентов в картах."""
+        r = cdn_runner()
+        await r._set_cdn_policy(dict(CDN_MSG))
+        await r._set_cdn_policy(dict(CDN_MSG))
+
+        assert r._run_hostnet.await_count == 1
+        state = json.loads(r._send.await_args.args[0]["output"])
+        assert state["unchanged"] is True
+
+    @pytest.mark.asyncio
+    async def test_changed_policy_is_applied_incrementally(self):
+        r = cdn_runner()
+        await r._set_cdn_policy(dict(CDN_MSG))
+        changed = dict(CDN_MSG, rules=[*CDN_MSG["rules"],
+                                       {"port": 4445, "action": "shape", "rate_kbit": 2048}])
+        await r._set_cdn_policy(changed)
+
+        assert r._run_hostnet.await_count == 2
+        script = r._run_hostnet.await_args.args[0]
+        assert "loadall" not in script
+        assert "map update" in script and "tc " not in script
+
+    @pytest.mark.asyncio
+    async def test_lost_pins_trigger_a_full_install(self):
+        r = cdn_runner([("ACTIVE=1", 0), ("RELOAD=1", shaper.RELOAD_EXIT), ("ACTIVE=1", 0)])
+        await r._set_cdn_policy(dict(CDN_MSG))
+        changed = dict(CDN_MSG, clients=["1.2.3.4", "5.6.7.8"])
+        await r._set_cdn_policy(changed)
+
+        assert r._run_hostnet.await_count == 3
+        assert "loadall" in r._run_hostnet.await_args.args[0]
+
+    @pytest.mark.asyncio
+    async def test_failed_install_is_redone_fully(self):
+        r = cdn_runner(("ERROR=boom", 1))
+        await r._set_cdn_policy(dict(CDN_MSG))
+        await r._set_cdn_policy(dict(CDN_MSG))
+
+        assert r._run_hostnet.await_count == 2
+        for call in r._run_hostnet.await_args_list:
+            assert "loadall" in call.args[0]
+        reply = r._send.await_args.args[0]
+        assert reply["status"] == "error"
+        assert json.loads(reply["output"])["error"].startswith("CDN: ")
+
+    @pytest.mark.asyncio
+    async def test_empty_policy_disables_once(self):
+        r = cdn_runner()
+        empty = {**CDN_MSG, "rules": [], "clients": []}
+        await r._set_cdn_policy(dict(empty))
+        await r._set_cdn_policy(dict(empty))
+
+        # Первый пустой тик снимает установку, повторные — no-op
+        assert r._run_hostnet.await_count == 1
+        script = r._run_hostnet.await_args.args[0]
+        assert "umount" in script and "loadall" not in script
+        state = json.loads(r._send.await_args.args[0]["output"])
+        assert state["unchanged"] is True and state["active"] is False
+
+    @pytest.mark.asyncio
+    async def test_lo_failure_does_not_change_the_eth0_result(self):
+        """sync_throttled_ips: сбой зеркала на lo помечается CDN:, но
+        персональные лимиты на eth0 считаются применёнными."""
+        r = cdn_runner([("UPDATED=1", 0), ("boom", 1)])
+        r._shaper_loaded = True
+        r._cdn_loaded = True
+        await r._sync_throttled_ips({
+            "type": "sync_throttled_ips", "command_id": "throttle",
+            "rules": [{"ip": "9.9.9.9", "rate_kbit": 512}],
+        })
+
+        reply = r._send.await_args.args[0]
+        assert reply["status"] == "completed"
+        assert "CDN:" in reply["output"]
+
+    @pytest.mark.asyncio
+    async def test_throttled_ipv4_is_mirrored_to_lo_as_label(self):
+        r = cdn_runner([("UPDATED=1", 0), ("UPDATED=1", 0)])
+        r._shaper_loaded = True
+        r._cdn_loaded = True
+        await r._sync_throttled_ips({
+            "type": "sync_throttled_ips", "command_id": "throttle",
+            "rules": [{"ip": "9.9.9.9", "rate_kbit": 512},
+                      {"ip": "2001:db8::1", "rate_kbit": 512}],
+        })
+
+        assert r._run_hostnet.await_count == 2
+        lo_script = r._run_hostnet.await_args.args[0]
+        assert f"rws_personal key hex {_hex(shaper.cdn_label_key('9.9.9.9'))}" in lo_script
+        # IPv6-записи на lo не транслируются
+        assert lo_script.count("map update") == 1

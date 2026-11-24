@@ -47,8 +47,18 @@ ALLOWED_COMMAND_TYPES = {
     "sync_throttled_ips",
     "set_ndpi",
     "set_shaper",
+    "set_cdn_policy",
     "ping",
 }
+
+
+def _is_ipv4(ip: str) -> bool:
+    """Адрес — IPv4 (метки клиентов за CDN строятся только из него)."""
+    import ipaddress
+    try:
+        return ipaddress.ip_address(str(ip)).version == 4
+    except ValueError:
+        return False
 
 
 def _is_forbidden(command_text: str) -> bool:
@@ -118,6 +128,15 @@ class CommandRunner:
         self._penalties_seen: Dict[tuple, float] = {}
         #: Последний ответ set_shaper — отдаём его, если настройки не менялись
         self._shaper_state: Optional[dict] = None
+        # CDN-политика (команда set_cdn_policy): правила по портам инбаундов
+        # и allowlist клиентов за CDN. Установка на lo своя — и состояние её
+        # своё. «Загружена» — в этом процессе агента: после перезапуска пинов
+        # нет, и ставить приходится заново. «Очищена» — пустая политика уже
+        # сняла всё, и повторные пустые тики ничего не делают.
+        self._cdn_rules: Dict[int, tuple] = {}
+        self._cdn_clients: set = set()
+        self._cdn_loaded = False
+        self._cdn_cleared = False
 
     async def handle(self, msg: dict) -> None:
         """Route an incoming command message."""
@@ -169,6 +188,8 @@ class CommandRunner:
             await self._set_ndpi(msg)
         elif msg_type == "set_shaper":
             await self._set_shaper(msg)
+        elif msg_type == "set_cdn_policy":
+            await self._set_cdn_policy(msg)
 
     async def _run_shell(self, script: str, timeout: int) -> tuple:
         """Run a shell script (on the HOST via nsenter when host_mode).
@@ -341,6 +362,25 @@ class CommandRunner:
                 incremental = False
         if not incremental:
             output, exit_code = await self._shaper_apply()
+
+        # Те же лимиты действуют и для клиента за CDN: IPv4-записи
+        # транслируются в метки и пишутся в карты lo. Сбой части на lo не
+        # меняет результат части на eth0 — сообщаем отдельно.
+        # getattr: состояние живёт в __init__, тесты собирают раннер без него
+        if getattr(self, "_cdn_loaded", False):
+            prev_v4 = {ip: k for ip, k in previous.items() if _is_ipv4(ip)}
+            new_v4 = {ip: k for ip, k in personal.items() if _is_ipv4(ip)}
+            lo_set = {ip: k for ip, k in new_v4.items() if prev_v4.get(ip) != k}
+            lo_del = [ip for ip in prev_v4 if ip not in new_v4]
+            if lo_set or lo_del:
+                lo_out, lo_rc = await self._run_hostnet(
+                    shaper.build_cdn_personal_update_script(lo_set, lo_del), timeout=60,
+                )
+                if lo_rc != 0:
+                    logger.error(
+                        "Throttling on lo failed (exit=%d): %.500s", lo_rc, lo_out,
+                    )
+                    output = (output + f"\nCDN: lo update failed: {lo_out.strip()[-500:]}").strip()
 
         if exit_code == 0:
             logger.info("Throttling applied: %d addresses", len(personal))
@@ -653,6 +693,123 @@ class CommandRunner:
             )
         else:
             logger.error("Shaper failed (exit=%d): %.500s", exit_code, output)
+
+        await self._send({
+            "type": "command_result",
+            "command_id": command_id,
+            "status": "completed" if exit_code == 0 else "error",
+            "output": json.dumps(state, ensure_ascii=False),
+            "exit_code": exit_code,
+        })
+
+    # ── CDN-политика ─────────────────────────────────────────────
+
+    def _cdn_personal(self) -> Dict[str, int]:
+        """Персональные лимиты для карт lo: IPv4-записи мягкой блокировки."""
+        return {ip: kbit for ip, kbit in self._shaper_personal.items() if _is_ipv4(ip)}
+
+    async def _apply_cdn_state(self, rules: Dict[int, tuple], clients: set) -> tuple:
+        """Применить состояние CDN-политики на lo: полная установка или инкремент.
+
+        Полная установка — когда программа в этом процессе ещё не стояла или
+        пины потерялись; инкремент — только разница множеств, без разрыва
+        трафика. При сбое флаг «загружена» сбрасывается: следующая команда
+        сделает полную установку.
+        """
+        from . import shaper
+
+        drop_mode = self._settings.cdn_drop_mode
+        if self._cdn_loaded:
+            prev_rules, prev_clients = self._cdn_rules, self._cdn_clients
+            if prev_rules == rules and prev_clients == clients:
+                # Повтор с тем же содержимым: переустановка только сбросила бы
+                # состояния клиентов в картах
+                return "UNCHANGED=1", 0
+            script = shaper.build_cdn_update_script(
+                rules_set={p: r for p, r in rules.items() if prev_rules.get(p) != r},
+                rules_del=[p for p in prev_rules if p not in rules],
+                clients_set=clients - prev_clients,
+                clients_del=prev_clients - clients,
+                drop_mode=drop_mode,
+            )
+            output, exit_code = await self._run_hostnet(script, timeout=60)
+            if exit_code != shaper.RELOAD_EXIT:
+                if exit_code == 0:
+                    self._cdn_rules, self._cdn_clients = dict(rules), set(clients)
+                else:
+                    self._cdn_loaded = False
+                return output, exit_code
+            # Пинов нет (агент перезапускался) — полная установка
+
+        script = shaper.build_cdn_apply_script(rules, clients, self._cdn_personal(), drop_mode)
+        output, exit_code = await self._run_hostnet(script, timeout=180)
+        if exit_code == 0:
+            self._cdn_rules, self._cdn_clients = dict(rules), set(clients)
+            self._cdn_loaded = True
+            self._cdn_cleared = False
+        else:
+            self._cdn_loaded = False
+        return output, exit_code
+
+    async def _set_cdn_policy(self, msg: dict) -> None:
+        """Политика ограничений для клиентов за CDN на этой ноде.
+
+        Payload: {"rules": [{"port": 4444, "action": "shape"|"drop",
+        "rate_kbit": N}, ...], "clients": ["1.2.3.4", ...]}.
+
+        Правила и клиенты заменяют прежние целиком; повтор с тем же
+        содержимым ничего не делает, пустая политика один раз снимает всё.
+        Отвечаем состоянием: встала ли политика на самом деле и почему
+        не встала, если не встала.
+        """
+        from . import shaper
+
+        command_id = msg.get("command_id")
+        rules, skipped_rules = shaper.parse_cdn_policy(msg.get("rules") or [])
+        clients, skipped_clients = shaper.parse_cdn_clients(msg.get("clients") or [])
+        if skipped_rules or skipped_clients:
+            logger.warning(
+                "set_cdn_policy: skipped %d rules, %d clients",
+                skipped_rules, skipped_clients,
+            )
+
+        if rules and clients:
+            output, exit_code = await self._apply_cdn_state(rules, clients)
+        else:
+            # Пустая политика снимает всё один раз; повторные пустые тики —
+            # no-op, чтобы не дёргать ноду каждые полминуты
+            if not self._cdn_cleared:
+                output, exit_code = await self._run_hostnet(
+                    shaper.build_cdn_disable_script(), timeout=60,
+                )
+                if exit_code == 0:
+                    self._cdn_rules, self._cdn_clients = {}, set()
+                    self._cdn_loaded = False
+                    self._cdn_cleared = True
+            else:
+                output, exit_code = "UNCHANGED=1", 0
+
+        report = shaper.parse_report(output)
+        error = report.get("ERROR")
+        if exit_code != 0 and not error:
+            tail = [line for line in output.strip().splitlines() if line.strip()]
+            error = tail[-1] if tail else f"exit code {exit_code}"
+        state = {
+            "active": exit_code == 0 and bool(self._cdn_rules and self._cdn_clients),
+            "rules": len(self._cdn_rules),
+            "clients": len(self._cdn_clients),
+            "unchanged": report.get("UNCHANGED") == "1",
+            "error": f"CDN: {error}" if error else None,
+        }
+
+        if exit_code == 0:
+            logger.info(
+                "CDN policy applied: %d rules, %d clients%s",
+                state["rules"], state["clients"],
+                " (unchanged)" if state["unchanged"] else "",
+            )
+        else:
+            logger.error("CDN policy failed (exit=%d): %.500s", exit_code, output)
 
         await self._send({
             "type": "command_result",
