@@ -79,6 +79,11 @@ _ACTIVITY_TTL_MINUTES = 30      # дольше — адрес выбрасыва
 _ACTIVITY_SWEEP_SECONDS = 300
 _last_activity_sweep: datetime = datetime.min
 
+# Активность клиентов по инбаундам для CDN-политики (docs/tasks/cdn-policy.md,
+# §7.1): node_uuid → inbound_tag → ip → last_seen. Панель берёт отсюда
+# живые адреса за окно и сама держит гистерезис дольше окна.
+_cdn_activity: dict[str, dict[str, dict[str, datetime]]] = {}
+
 
 def _as_naive_utc(value) -> Optional[datetime]:
     if not isinstance(value, datetime):
@@ -97,6 +102,35 @@ def _note_activity(batch: list) -> None:
         else:
             rec[1] = max(rec[1], seen)
             rec[2] = c.get("node_uuid") or rec[2]
+        node_uuid = c.get("node_uuid")
+        tag = (c.get("device_info") or {}).get("inbound_tag")
+        if node_uuid and tag:
+            tags = _cdn_activity.setdefault(str(node_uuid), {})
+            tags.setdefault(str(tag), {})[c["ip_address"]] = seen
+
+
+def cdn_live_ips(window_minutes: int = _ACTIVITY_WINDOW_MINUTES) -> dict:
+    """Живые адреса по нодам и инбаундам за окно — для CDN-политики."""
+    horizon = datetime.utcnow() - timedelta(minutes=window_minutes)
+    return {
+        node: {
+            tag: [ip for ip, last in ips.items() if last >= horizon]
+            for tag, ips in tags.items()
+        }
+        for node, tags in _cdn_activity.items()
+    }
+
+
+def _cdn_activity_counts(window_minutes: int = _ACTIVITY_WINDOW_MINUTES) -> dict:
+    """node_uuid → inbound_tag → число живых адресов — для карточек панели."""
+    horizon = datetime.utcnow() - timedelta(minutes=window_minutes)
+    return {
+        node: {
+            tag: sum(1 for last in ips.values() if last >= horizon)
+            for tag, ips in tags.items()
+        }
+        for node, tags in _cdn_activity.items()
+    }
 
 
 def _live_connections(user_uuids) -> Dict[str, list]:
@@ -128,6 +162,15 @@ def _sweep_activity(now: datetime) -> None:
             del ips[ip]
         if not ips:
             del _activity[uid]
+    for node in list(_cdn_activity):
+        tags = _cdn_activity[node]
+        for tag in list(tags):
+            for ip in [ip for ip, last in tags[tag].items() if last < horizon]:
+                del tags[tag][ip]
+            if not tags[tag]:
+                del tags[tag]
+        if not tags:
+            del _cdn_activity[node]
 
 # ── Violation detection queue ──────────────────────────────
 # Instead of spawning a task per batch, accumulate user UUIDs in a set

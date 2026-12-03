@@ -2530,7 +2530,8 @@
       "public": "Public API",
       "reputation": "IP reputation",
       "session": "Sessions",
-      "support_event": "Support events"
+      "support_event": "Support events",
+      "cdn_policy": "CDN policy"
     },
     "actions": {
       "create": "Create",
@@ -2844,7 +2845,8 @@
         "access_policy": "Access policy updated",
         "api_key": "API key updated",
         "webhook": "Webhook updated",
-        "config_profile": "Config profile updated"
+        "config_profile": "Config profile updated",
+        "cdn_policy": "CDN policy updated"
       },
       "delete": {
         "user": "User deleted",
@@ -2885,7 +2887,8 @@
         "user": "User traffic reset"
       },
       "sync": {
-        "system": "System sync"
+        "system": "System sync",
+        "cdn_policy": "Forced CDN policy sync"
       },
       "change_password": {
         "admin": "Password changed",

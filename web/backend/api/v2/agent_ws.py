@@ -153,6 +153,15 @@ async def agent_websocket(
     except Exception as e:
         logger.debug("Failed to push nDPI setting to agent %s: %s", node_uuid, e)
 
+    # CDN-политика — после шейпера и лимитов: программа у них общая, и
+    # порядок установки уже выверен. Агент после перезапуска про применённую
+    # политику не помнит.
+    try:
+        from web.backend.core import cdn_policy
+        await cdn_policy.push_on_connect(node_uuid, token)
+    except Exception as e:
+        logger.debug("Failed to push CDN policy to agent %s: %s", node_uuid, e)
+
     try:
         while True:
             try:
@@ -186,10 +195,13 @@ async def agent_websocket(
                         logger.debug("Failed to update agent ping timestamp: %s", e)
 
                 elif msg_type == "command_result":
-                    from web.backend.core import shaper_rollout
+                    from web.backend.core import shaper_rollout, cdn_policy
                     if msg.get("command_id") == shaper_rollout.COMMAND_ID:
                         # Ответ шейпера — состояние ноды, а не запись журнала скриптов
                         await shaper_rollout.store_result(node_uuid, msg)
+                    elif msg.get("command_id") == cdn_policy.COMMAND_ID:
+                        # Ответ CDN-политики — тоже состояние, а не журнал
+                        await cdn_policy.store_result(node_uuid, msg)
                     else:
                         # Agent finished executing a command — log it
                         await _handle_command_result(node_uuid, msg)
