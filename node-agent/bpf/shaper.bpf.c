@@ -243,13 +243,33 @@ static __always_inline int parse(struct __sk_buff *skb, __u32 l2, int egress,
 		key->addr[3] = egress ? ip.daddr : ip.saddr;
 	} else if (skb->protocol == bpf_htons(ETH_P_IPV6)) {
 		struct ipv6hdr ip6;
+		__u32 l4_off;
 
 		if (bpf_skb_load_bytes(skb, l2, &ip6, sizeof(ip6)))
 			return 0;
-		/* Цепочки расширенных заголовков не разбираем: клиентский TCP/UDP идёт без них */
-		if (ip6.nexthdr != IPPROTO_TCP && ip6.nexthdr != IPPROTO_UDP)
+		l4_off = l2 + sizeof(ip6);
+		if (ip6.nexthdr == IPPROTO_TCP || ip6.nexthdr == IPPROTO_UDP) {
+			/* обычный пакет */
+		} else if (ip6.nexthdr == 0) {
+			/* BIG TCP на IPv6: GSO-суперпакет >64 КБ оформлен как
+			 * jumbogram — Hop-by-Hop с опцией Jumbo Payload (RFC 2675),
+			 * L4-заголовок лежит за HBH. Без разбора HBH такие пакеты
+			 * уходили мимо шейпинга, а это до двух третей байтов. */
+			struct { __u8 nexthdr; __u8 hdrlen; } hbh;
+
+			if (bpf_skb_load_bytes(skb, l4_off, &hbh, sizeof(hbh)))
+				return 0;
+			if (hbh.nexthdr != IPPROTO_TCP && hbh.nexthdr != IPPROTO_UDP)
+				return 0;
+			if (hbh.hdrlen > 8)
+				return 0;
+			l4_off += ((__u32)hbh.hdrlen + 1) * 8;
+		} else {
+			/* Прочие цепочки расширенных заголовков не разбираем:
+			 * клиентский TCP/UDP идёт без них */
 			return 0;
-		if (bpf_skb_load_bytes(skb, l2 + sizeof(ip6), ports, sizeof(ports)))
+		}
+		if (bpf_skb_load_bytes(skb, l4_off, ports, sizeof(ports)))
 			return 0;
 		if (egress)
 			__builtin_memcpy(key->addr, ip6.daddr.in6_u.u6_addr32, sizeof(key->addr));
