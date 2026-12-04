@@ -431,3 +431,49 @@ class TestCollectorActivity:
         }]
         collector._note_activity(batch)
         assert collector.cdn_live_ips() == {}
+
+
+class TestQueueLag:
+    """Аномалия часов от агента: max(down_last − now) в статусе ноды (§13.5 ТЗ)."""
+
+    def _db(self, conn):
+        db = MagicMock()
+        cm = MagicMock()
+        cm.__aenter__ = AsyncMock(return_value=conn)
+        cm.__aexit__ = AsyncMock(return_value=False)
+        db.acquire = MagicMock(return_value=cm)
+        return db
+
+    @pytest.mark.asyncio
+    async def test_lag_is_stored_in_node_status(self):
+        conn = AsyncMock()
+        prev = {NODE: {"active": True, "at": "2026-12-04T00:00:00"}}
+        with patch("shared.database.db_service", self._db(conn)), \
+             patch.object(cdn_policy, "load_status", AsyncMock(return_value=dict(prev))):
+            await cdn_policy.store_queue_lag(NODE, 3.4567)
+        stored = json.loads(conn.execute.await_args.args[3])[NODE]
+        assert stored["queue_lag_s"] == 3.457
+        assert stored["active"] is True
+        assert stored["at"] == "2026-12-04T00:00:00"
+
+    @pytest.mark.asyncio
+    async def test_lag_none_is_ignored(self):
+        conn = AsyncMock()
+        with patch("shared.database.db_service", self._db(conn)):
+            await cdn_policy.store_queue_lag(NODE, None)
+        conn.execute.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_store_result_keeps_fresh_lag(self):
+        """Ответ на set_cdn_policy не затирает свежий queue_lag_s."""
+        conn = AsyncMock()
+        prev = {NODE: {"queue_lag_s": 4.2}}
+        state = {"active": True, "rules": 1, "clients": 1, "unchanged": False,
+                 "error": None, "drop_error": None}
+        with patch("shared.database.db_service", self._db(conn)), \
+             patch.object(cdn_policy, "load_status", AsyncMock(return_value=dict(prev))):
+            await cdn_policy.store_result(NODE, {"command_id": "cdn_policy",
+                                                 "output": json.dumps(state)})
+        stored = json.loads(conn.execute.await_args.args[3])[NODE]
+        assert stored["queue_lag_s"] == 4.2
+        assert stored["active"] is True

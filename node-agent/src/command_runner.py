@@ -491,6 +491,37 @@ class CommandRunner:
             except Exception as e:
                 logger.warning("CDN-DROP: ensure failed: %s", e)
 
+    async def collect_queue_lag(self) -> "Optional[float]":
+        """Максимум опережения часов по картам клиентов; None — нет данных."""
+        from . import shaper
+
+        if not (self._cdn_loaded or self._shaper_loaded):
+            return None
+        output, exit_code = await self._communicate(shaper.QUEUE_LAG_DUMP, timeout=30)
+        if exit_code != 0:
+            return None
+        return shaper.parse_queue_lag(output, time.monotonic_ns())
+
+    async def watch_queue_lag(self, shutdown_event: asyncio.Event, interval: int = 60) -> None:
+        """Раз в минуту сообщать панели максимум (down_last − now) (раздел 13.5 ТЗ).
+
+        Значение выше горизонта — аномалия часов, панель показывает её
+        бейджем «Аномалия очереди» на карточке ноды.
+        """
+        while not shutdown_event.is_set():
+            try:
+                await asyncio.wait_for(shutdown_event.wait(), timeout=interval)
+                return
+            except asyncio.TimeoutError:
+                pass
+            try:
+                lag = await self.collect_queue_lag()
+                if lag is None:
+                    continue
+                await self._send({"type": "queue_lag", "queue_lag_s": round(lag, 3)})
+            except Exception as e:
+                logger.warning("Queue lag check failed: %s", e)
+
     async def _shaper_apply(self) -> tuple:
         """Поставить программу заново или снять её, если лимитов не осталось."""
         from . import shaper

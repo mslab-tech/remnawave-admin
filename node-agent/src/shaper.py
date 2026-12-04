@@ -829,6 +829,13 @@ def build_cdn_drop_ensure_script() -> str:
 #: Дамп карты штрафов; своя bpffs видна только контейнеру агента
 PENALTIES_DUMP = f"bpftool -j map dump pinned {PIN_DIR}/maps/rws_penalties"
 
+#: Дамп карт состояний клиентов (общая eth0 и CDN на lo) для контроля часов;
+#: разделитель === отделяет два JSON-массива bpftool (раздел 13.5 ТЗ)
+QUEUE_LAG_DUMP = (
+    f"bpftool -j map dump pinned {PIN_DIR}/maps/rws_clients 2>/dev/null; echo ===; "
+    f"bpftool -j map dump pinned {CDN_PIN_DIR}/maps/rws_cdn_states 2>/dev/null"
+)
+
 
 def _raw_bytes(value) -> bytes:
     """bpftool -j печатает байты списком строк «0x..»."""
@@ -868,6 +875,37 @@ def parse_penalties(output: str, now_mono_ns: int, now_wall: float) -> List[dict
             "bytes": total,
         })
     return events
+
+
+def parse_queue_lag(output: str, now_mono_ns: int) -> Optional[float]:
+    """Максимум (down_last − now) по всем состояниям клиентов, секунды.
+
+    Часы монотонные (bpf_ktime_get_ns): значение больше горизонта (2 с) —
+    аномалия, которую панель показывает бейджем (раздел 13.5 ТЗ).
+    Отставшие часы дают 0; пустые или битые дампы — None (нет данных,
+    это не аномалия). down_last — первый u64 значения записи.
+    """
+    import json
+
+    best: Optional[int] = None
+    for part in output.split("\n===\n"):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            items = json.loads(part)
+        except ValueError:
+            continue
+        for item in items if isinstance(items, list) else []:
+            try:
+                (down_last,) = struct.unpack("<Q", _raw_bytes(item["value"])[:8])
+            except (KeyError, TypeError, ValueError, struct.error):
+                continue
+            if best is None or down_last > best:
+                best = down_last
+    if best is None:
+        return None
+    return max(0.0, (best - now_mono_ns) / 1e9)
 
 
 def parse_report(output: str) -> Dict[str, str]:

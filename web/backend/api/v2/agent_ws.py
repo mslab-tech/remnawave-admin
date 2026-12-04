@@ -214,6 +214,14 @@ async def agent_websocket(
                     except Exception as e:
                         logger.warning("Failed to handle shaper penalties from %s: %s", node_uuid, e)
 
+                elif msg_type == "queue_lag":
+                    # Аномалия часов шейпера: max(down_last − now) — в статус ноды
+                    from web.backend.core import cdn_policy
+                    try:
+                        await cdn_policy.store_queue_lag(node_uuid, msg.get("queue_lag_s"))
+                    except Exception as e:
+                        logger.warning("Failed to store queue lag from %s: %s", node_uuid, e)
+
                 elif msg_type == "script_output":
                     # Streaming script output — forward to frontend SSE/WS
                     await _handle_script_output(node_uuid, msg)

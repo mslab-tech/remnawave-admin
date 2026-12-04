@@ -265,6 +265,8 @@ async def run_agent() -> None:
         penalties_task = asyncio.create_task(cmd_runner.watch_penalties(shutdown_event))
         # Позиция правила REJECT для CDN drop — после ufw reload её надо вернуть
         cdn_drop_task = asyncio.create_task(cmd_runner.watch_cdn_drop(shutdown_event))
+        # Аномалия часов шейпера: max(down_last − now) по картам, раз в минуту
+        queue_lag_task = asyncio.create_task(cmd_runner.watch_queue_lag(shutdown_event))
 
     try:
         while not shutdown_event.is_set():

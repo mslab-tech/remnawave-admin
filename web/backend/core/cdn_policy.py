@@ -358,6 +358,23 @@ async def push_on_connect(node_uuid: str, token: str) -> None:
     await _send(node_uuid, build_command(rules, clients), token, force=True)
 
 
+async def store_queue_lag(node_uuid: str, lag_s: Optional[float]) -> None:
+    """Записать максимум (down_last − now) от агента в статус ноды (§13.5 ТЗ).
+
+    Отдельное сообщение queue_lag приходит раз в минуту между ответами на
+    set_cdn_policy; в сохранённое состояние ноды просто добавляем поле —
+    панель поднимет бейдж «Аномалия очереди», когда лаг выше горизонта.
+    """
+    if lag_s is None:
+        return
+    status = await load_status()
+    state = dict(status.get(node_uuid) or {})
+    state["queue_lag_s"] = round(float(lag_s), 3)
+    state.setdefault("at", datetime.utcnow().isoformat())
+    status[node_uuid] = state
+    await _settings_set(STATUS_KEY, status)
+
+
 async def store_result(node_uuid: str, msg: Dict[str, Any]) -> None:
     """Сохранить ответ агента на set_cdn_policy (раздел 7.3 ТЗ)."""
     output = msg.get("output") or ""
@@ -370,6 +387,11 @@ async def store_result(node_uuid: str, msg: Dict[str, Any]) -> None:
         state = {"active": False, "error": output[-500:] or str(msg.get("status") or "unknown")}
 
     status = await load_status()
+    # queue_lag_s живёт между ответами: отдельное сообщение queue_lag,
+    # а set_cdn_policy его не несёт — не затираем свежее значение старым
+    prev = status.get(node_uuid) or {}
+    if "queue_lag_s" in prev and "queue_lag_s" not in state:
+        state["queue_lag_s"] = prev["queue_lag_s"]
     status[node_uuid] = {**state, "at": datetime.utcnow().isoformat()}
     await _settings_set(STATUS_KEY, status)
     if state.get("error"):
