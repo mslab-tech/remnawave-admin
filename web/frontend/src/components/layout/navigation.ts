@@ -24,6 +24,7 @@ import {
   Wallet,
   FileText,
   Boxes,
+  Gauge,
   Network,
   type LucideIcon,
 } from '@/components/brand/icons'
@@ -92,6 +93,7 @@ export const navigation: NavigationEntry[] = [
     permission: null,
     anyPermission: [{ resource: 'fleet', action: 'view' }, { resource: 'nodes', action: 'view' }],
   },
+  { name: 'nav.cdnPolicy', href: '/cdn-policy', icon: Gauge, permission: { resource: 'nodes', action: 'view' } },
   { name: 'nav.dns', href: '/dns', icon: Network, permission: { resource: 'dns', action: 'view' } },
   { name: 'nav.bscheck', href: '/bscheck', icon: ShieldCheck, permission: { resource: 'bscheck', action: 'view' } },
   { name: 'nav.finance', href: '/finance', icon: Wallet, permission: { resource: 'finance', action: 'view' } },

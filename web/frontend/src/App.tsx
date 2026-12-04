@@ -39,6 +39,7 @@ const Notifications = lazy(() => import('./pages/Notifications'))
 const MailServer = lazy(() => import('./pages/MailServer'))
 const Finance = lazy(() => import('./pages/Finance'))
 const Dns = lazy(() => import('./pages/Dns'))
+const CdnPolicy = lazy(() => import('./pages/CdnPolicy'))
 const BsCheck = lazy(() => import('./pages/BsCheck'))
 const Backup = lazy(() => import('./pages/Backup'))
 const Support = lazy(() => import('./pages/Support'))
@@ -102,6 +103,7 @@ function ProtectedShell() {
             <Route path="/analytics" element={<Analytics />} />
             <Route path="/finance" element={<Finance />} />
             <Route path="/dns" element={<Dns />} />
+            <Route path="/cdn-policy" element={<CdnPolicy />} />
             <Route path="/bscheck" element={<BsCheck />} />
             <Route path="/billing" element={<Navigate to="/finance" replace />} />
             {/* Сюда вели уведомления о новых письмах, пока ссылка была неверной */}
