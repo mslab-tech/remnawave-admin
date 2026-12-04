@@ -24,6 +24,20 @@
  * любой ноде, даже там, где общий шейпер выключен. Действует меньший из
  * потолков — общего, персонального и штрафного; 0 значит «без лимита».
  *
+ * CDN-политика (та же программа на lo): клиенты за CDN видны ядру только
+ * по адресу-метке fd00:1::…, который nginx назначает соединению с Xray.
+ * Правила живут в rws_cdn_rules по порту инбаунда, allowlist — в
+ * rws_cdn_clients по метке, состояние — в rws_cdn_states по паре
+ * (метка, порт). CDN-лимит действует, когда на порт пакета есть правило
+ * и метка клиента есть в allowlist; с персональным лимитом считаются обе
+ * корзины, пакет ждёт более позднее из двух времён.
+ *
+ * Часы клиента (down_last / up_next) подчиняются инвариантам I1–I5:
+ * отброшенный пакет часы не двигает, записываемое значение не дальше
+ * горизонта, отравленное состояние лечится само. Без этого отброшенные
+ * пакеты TCP-повторов уводили часы на сотни секунд вперёд и клиент
+ * оказывался отрезан надолго.
+ *
  * Пропущенный пакет получает вердикт TC_ACT_UNSPEC, а не TC_ACT_OK: так
  * проверка идёт дальше, и фильтры других сервисов на этом же хуке работают.
  */
@@ -136,6 +150,54 @@ struct {
 	__type(value, struct shaper_stats);
 } rws_stats SEC(".maps");
 
+/* ── CDN-политика (та же программа, но на lo) ───────────────────── */
+
+#define CDN_SHAPE 1
+#define CDN_DROP  2
+
+/* Правило на порт инбаунда: байт/с в каждую сторону и действие.
+ * Раскладку повторяет src/shaper.py (struct.pack '<3Q') — менять вместе. */
+struct cdn_rule {
+	__u64 down_rate;
+	__u64 up_rate;
+	__u64 action;          /* CDN_SHAPE или CDN_DROP */
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 64);
+	__type(key, __u16);          /* порт инбаунда */
+	__type(value, struct cdn_rule);
+} rws_cdn_rules SEC(".maps");
+
+/* Allowlist: метка клиента fd00:1::… есть → клиента ограничиваем. */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 16384);
+	__type(key, struct client_key);
+	__type(value, __u8);
+} rws_cdn_clients SEC(".maps");
+
+/* Состояние CDN-корзины по паре (метка, порт): инбаунды с разными
+ * лимитами не делят один бюджет. LRU — состояния чистятся сами. */
+struct cdn_state_key {
+	__u32 addr[4];
+	__u16 port;
+	__u16 pad;
+};
+
+struct cdn_state {
+	__u64 down_last;
+	__u64 up_next;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 65536);
+	__type(key, struct cdn_state_key);
+	__type(value, struct cdn_state);
+} rws_cdn_states SEC(".maps");
+
 enum { ST_DELAYED, ST_DROPPED_DOWN, ST_DROPPED_UP, ST_PENALTIES };
 
 static __always_inline void stat_inc(int which)
@@ -181,13 +243,33 @@ static __always_inline int parse(struct __sk_buff *skb, __u32 l2, int egress,
 		key->addr[3] = egress ? ip.daddr : ip.saddr;
 	} else if (skb->protocol == bpf_htons(ETH_P_IPV6)) {
 		struct ipv6hdr ip6;
+		__u32 l4_off;
 
 		if (bpf_skb_load_bytes(skb, l2, &ip6, sizeof(ip6)))
 			return 0;
-		/* Цепочки расширенных заголовков не разбираем: клиентский TCP/UDP идёт без них */
-		if (ip6.nexthdr != IPPROTO_TCP && ip6.nexthdr != IPPROTO_UDP)
+		l4_off = l2 + sizeof(ip6);
+		if (ip6.nexthdr == IPPROTO_TCP || ip6.nexthdr == IPPROTO_UDP) {
+			/* обычный пакет */
+		} else if (ip6.nexthdr == 0) {
+			/* BIG TCP на IPv6: GSO-суперпакет >64 КБ оформлен как
+			 * jumbogram — Hop-by-Hop с опцией Jumbo Payload (RFC 2675),
+			 * L4-заголовок лежит за HBH. Без разбора HBH такие пакеты
+			 * уходили мимо шейпинга, а это до двух третей байтов. */
+			struct { __u8 nexthdr; __u8 hdrlen; } hbh;
+
+			if (bpf_skb_load_bytes(skb, l4_off, &hbh, sizeof(hbh)))
+				return 0;
+			if (hbh.nexthdr != IPPROTO_TCP && hbh.nexthdr != IPPROTO_UDP)
+				return 0;
+			if (hbh.hdrlen > 8)
+				return 0;
+			l4_off += ((__u32)hbh.hdrlen + 1) * 8;
+		} else {
+			/* Прочие цепочки расширенных заголовков не разбираем:
+			 * клиентский TCP/UDP идёт без них */
 			return 0;
-		if (bpf_skb_load_bytes(skb, l2 + sizeof(ip6), ports, sizeof(ports)))
+		}
+		if (bpf_skb_load_bytes(skb, l4_off, ports, sizeof(ports)))
 			return 0;
 		if (egress)
 			__builtin_memcpy(key->addr, ip6.daddr.in6_u.u6_addr32, sizeof(key->addr));
@@ -211,6 +293,21 @@ static __always_inline struct client_state *client(struct client_key *key, __u64
 	fresh.win_start = now;
 	bpf_map_update_elem(&rws_clients, key, &fresh, BPF_NOEXIST);
 	return bpf_map_lookup_elem(&rws_clients, key);
+}
+
+/* Состояние CDN-корзины; записи начинаются с «сейчас», чтобы новый клиент
+ * не получил ни долга, ни лишнего бюджета. */
+static __always_inline struct cdn_state *cdn_client_state(struct cdn_state_key *key, __u64 now)
+{
+	struct cdn_state *st = bpf_map_lookup_elem(&rws_cdn_states, key);
+	struct cdn_state fresh = {};
+
+	if (st)
+		return st;
+	fresh.down_last = now;
+	fresh.up_next = now;
+	bpf_map_update_elem(&rws_cdn_states, key, &fresh, BPF_NOEXIST);
+	return bpf_map_lookup_elem(&rws_cdn_states, key);
 }
 
 /* Меньший из двух потолков; 0 — «без лимита» и в сравнении не участвует. */
@@ -286,13 +383,16 @@ SEC("tc")
 int rws_egress(struct __sk_buff *skb)
 {
 	struct personal_limit *personal;
+	struct cdn_rule *cdn;
+	struct cdn_state *cdn_st = NULL;
+	struct cdn_state_key ckey = {};
 	struct client_key key = {};
 	struct client_state *st;
 	struct shaper_cfg *cfg;
-	__u64 now, rate, delay, t, t_next;
+	__u64 now, rate, cdn_rate, t, t_next, base_next, cdn_next, lim;
 	__u32 zero = 0;
 	__u16 port;
-	int on_port;
+	int on_port, has_personal, has_cdn, cdn_client;
 
 	cfg = bpf_map_lookup_elem(&rws_cfg, &zero);
 	if (!cfg)
@@ -301,35 +401,85 @@ int rws_egress(struct __sk_buff *skb)
 		return TC_ACT_UNSPEC;
 	personal = bpf_map_lookup_elem(&rws_personal, &key);
 	on_port = bpf_map_lookup_elem(&rws_ports, &port) != NULL;
+	cdn = bpf_map_lookup_elem(&rws_cdn_rules, &port);
+	cdn_client = bpf_map_lookup_elem(&rws_cdn_clients, &key) != NULL;
+	/* Без барьера clang сворачивает проверки указателей в ИЛИ, а верификатор
+	 * такое запрещает: pointer |= pointer prohibited. */
+	has_personal = personal != NULL;
+	has_cdn = cdn != NULL;
+	barrier_var(has_personal);
 	barrier_var(on_port);
-	if (!personal && !on_port)
+	barrier_var(has_cdn);
+	barrier_var(cdn_client);
+	if (!has_personal && !on_port && !has_cdn)
 		return TC_ACT_UNSPEC;
+
+	/* Тихий drop по CDN-правилу. В режиме reject порт с drop сюда не
+	 * пишется — его SYN отбивает REJECT в netfilter. */
+	if (cdn && cdn_client && cdn->action == CDN_DROP)
+		return TC_ACT_SHOT;
 
 	now = bpf_ktime_get_ns();
 	st = client(&key, now);
 	if (!st)
 		return TC_ACT_UNSPEC;
+	if (cdn && cdn_client) {
+		__builtin_memcpy(ckey.addr, key.addr, sizeof(ckey.addr));
+		ckey.port = port;
+		cdn_st = cdn_client_state(&ckey, now);
+	}
 
 	rate = pick_rate(cfg, st, &key, now, skb->len, on_port ? cfg->down_rate : 0,
 			 personal ? personal->down_rate : 0, on_port);
-	if (!rate)
+	cdn_rate = (cdn && cdn_client) ? cdn->down_rate : 0;
+	if (!rate && !cdn_rate)
 		return TC_ACT_UNSPEC;
 
 	/* Своё время отправки мог назначить и TCP — берём более позднее */
 	t = skb->tstamp;
 	if (t < now)
 		t = now;
-	delay = (__u64)skb->len * NSEC_PER_SEC / rate;
-	t_next = st->down_last + delay;
-	if (t_next <= t) {
-		st->down_last = t;
-		return TC_ACT_UNSPEC;
+	lim = now + cfg->horizon_ns;
+
+	/* I3: состояние, отравленное старой версией или сбоем, лечится само */
+	if (st->down_last > lim)
+		st->down_last = now;
+	if (cdn_st && cdn_st->down_last > lim)
+		cdn_st->down_last = now;
+
+	/* I4: обе корзины считаются в локальных переменных, пишутся обе или
+	 * ни одной; пакет ждёт более позднее из двух времён */
+	t_next = t;
+	base_next = t;
+	cdn_next = t;
+	if (rate) {
+		base_next = st->down_last + (__u64)skb->len * NSEC_PER_SEC / rate;
+		if (base_next < t)
+			base_next = t;
+		if (base_next > t_next)
+			t_next = base_next;
 	}
-	if (t_next - now >= cfg->horizon_ns) {
+	if (cdn_rate && cdn_st) {
+		cdn_next = cdn_st->down_last + (__u64)skb->len * NSEC_PER_SEC / cdn_rate;
+		if (cdn_next < t)
+			cdn_next = t;
+		if (cdn_next > t_next)
+			t_next = cdn_next;
+	}
+
+	/* I1: сначала решение, потом запись — отброшенный пакет часы не двигает */
+	if (t_next > t && t_next - now >= cfg->horizon_ns) {
 		stat_inc(ST_DROPPED_DOWN);
 		return TC_ACT_SHOT;
 	}
-	st->down_last = t_next;
+	/* I2: записываемое значение не дальше горизонта */
+	if (rate)
+		st->down_last = base_next > lim ? lim : base_next;
+	if (cdn_rate && cdn_st)
+		cdn_st->down_last = cdn_next > lim ? lim : cdn_next;
+
+	if (t_next <= t)
+		return TC_ACT_UNSPEC;
 	skb->tstamp = t_next;
 	stat_inc(ST_DELAYED);
 	return TC_ACT_UNSPEC;
@@ -339,13 +489,16 @@ SEC("tc")
 int rws_ingress(struct __sk_buff *skb)
 {
 	struct personal_limit *personal;
+	struct cdn_rule *cdn;
+	struct cdn_state *cdn_st = NULL;
+	struct cdn_state_key ckey = {};
 	struct client_key key = {};
 	struct client_state *st;
 	struct shaper_cfg *cfg;
-	__u64 now, rate, t;
+	__u64 now, rate, cdn_rate, base_t, cdn_t;
 	__u32 zero = 0;
 	__u16 port;
-	int on_port;
+	int on_port, has_personal, has_cdn, cdn_client;
 
 	cfg = bpf_map_lookup_elem(&rws_cfg, &zero);
 	if (!cfg)
@@ -354,28 +507,60 @@ int rws_ingress(struct __sk_buff *skb)
 		return TC_ACT_UNSPEC;
 	personal = bpf_map_lookup_elem(&rws_personal, &key);
 	on_port = bpf_map_lookup_elem(&rws_ports, &port) != NULL;
+	cdn = bpf_map_lookup_elem(&rws_cdn_rules, &port);
+	cdn_client = bpf_map_lookup_elem(&rws_cdn_clients, &key) != NULL;
+	has_personal = personal != NULL;
+	has_cdn = cdn != NULL;
+	barrier_var(has_personal);
 	barrier_var(on_port);
-	if (!personal && !on_port)
+	barrier_var(has_cdn);
+	barrier_var(cdn_client);
+	if (!has_personal && !on_port && !has_cdn)
 		return TC_ACT_UNSPEC;
+
+	/* Тихий drop по CDN-правилу: SYN от nginx к Xray виден именно здесь */
+	if (cdn && cdn_client && cdn->action == CDN_DROP)
+		return TC_ACT_SHOT;
 
 	now = bpf_ktime_get_ns();
 	st = client(&key, now);
 	if (!st)
 		return TC_ACT_UNSPEC;
+	if (cdn && cdn_client) {
+		__builtin_memcpy(ckey.addr, key.addr, sizeof(ckey.addr));
+		ckey.port = port;
+		cdn_st = cdn_client_state(&ckey, now);
+	}
 
 	rate = pick_rate(cfg, st, &key, now, skb->len, on_port ? cfg->up_rate : 0,
 			 personal ? personal->up_rate : 0, on_port);
-	if (!rate)
+	cdn_rate = (cdn && cdn_client) ? cdn->up_rate : 0;
+	if (!rate && !cdn_rate)
 		return TC_ACT_UNSPEC;
 
-	t = st->up_next;
-	if (t < now)
-		t = now;
-	if (t - now > cfg->burst_ns) {
+	/* I5: оба бюджета считаются до записи; burst проверяется по уже
+	 * накопленной очереди, до добавления len (как в 1.9.0) */
+	base_t = now;
+	if (rate && st->up_next > now)
+		base_t = st->up_next;
+	cdn_t = now;
+	if (cdn_rate && cdn_st && cdn_st->up_next > now)
+		cdn_t = cdn_st->up_next;
+
+	if (rate && base_t - now > cfg->burst_ns) {
 		stat_inc(ST_DROPPED_UP);
 		return TC_ACT_SHOT;
 	}
-	st->up_next = t + (__u64)skb->len * NSEC_PER_SEC / rate;
+	if (cdn_rate && cdn_st && cdn_t - now > cfg->burst_ns) {
+		stat_inc(ST_DROPPED_UP);
+		return TC_ACT_SHOT;
+	}
+
+	/* запись только после обеих проверок */
+	if (rate)
+		st->up_next = base_t + (__u64)skb->len * NSEC_PER_SEC / rate;
+	if (cdn_rate && cdn_st)
+		cdn_st->up_next = cdn_t + (__u64)skb->len * NSEC_PER_SEC / cdn_rate;
 	return TC_ACT_UNSPEC;
 }
 

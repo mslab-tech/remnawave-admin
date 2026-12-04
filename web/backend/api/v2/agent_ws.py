@@ -153,6 +153,15 @@ async def agent_websocket(
     except Exception as e:
         logger.debug("Failed to push nDPI setting to agent %s: %s", node_uuid, e)
 
+    # CDN-политика — после шейпера и лимитов: программа у них общая, и
+    # порядок установки уже выверен. Агент после перезапуска про применённую
+    # политику не помнит.
+    try:
+        from web.backend.core import cdn_policy
+        await cdn_policy.push_on_connect(node_uuid, token)
+    except Exception as e:
+        logger.debug("Failed to push CDN policy to agent %s: %s", node_uuid, e)
+
     try:
         while True:
             try:
@@ -186,10 +195,13 @@ async def agent_websocket(
                         logger.debug("Failed to update agent ping timestamp: %s", e)
 
                 elif msg_type == "command_result":
-                    from web.backend.core import shaper_rollout
+                    from web.backend.core import shaper_rollout, cdn_policy
                     if msg.get("command_id") == shaper_rollout.COMMAND_ID:
                         # Ответ шейпера — состояние ноды, а не запись журнала скриптов
                         await shaper_rollout.store_result(node_uuid, msg)
+                    elif msg.get("command_id") == cdn_policy.COMMAND_ID:
+                        # Ответ CDN-политики — тоже состояние, а не журнал
+                        await cdn_policy.store_result(node_uuid, msg)
                     else:
                         # Agent finished executing a command — log it
                         await _handle_command_result(node_uuid, msg)
@@ -201,6 +213,14 @@ async def agent_websocket(
                         await shaper_rollout.handle_penalties(node_uuid, msg.get("events"))
                     except Exception as e:
                         logger.warning("Failed to handle shaper penalties from %s: %s", node_uuid, e)
+
+                elif msg_type == "queue_lag":
+                    # Аномалия часов шейпера: max(down_last − now) — в статус ноды
+                    from web.backend.core import cdn_policy
+                    try:
+                        await cdn_policy.store_queue_lag(node_uuid, msg.get("queue_lag_s"))
+                    except Exception as e:
+                        logger.warning("Failed to store queue lag from %s: %s", node_uuid, e)
 
                 elif msg_type == "script_output":
                     # Streaming script output — forward to frontend SSE/WS

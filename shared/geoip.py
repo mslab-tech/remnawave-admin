@@ -711,3 +711,111 @@ def get_geoip_service(db_service: Optional[DatabaseService] = None) -> GeoIPServ
     if _geoip_service is None:
         _geoip_service = GeoIPService(db_service=db_service)
     return _geoip_service
+# ── Классификация мобильности для CDN-политики ───────────────────
+#
+# Шейпинг/drop клиентов за CDN применяется только к подтверждённо
+# НЕмобильным IPv4 (docs/tasks/cdn-policy.md, §7.2). Поэтому класс
+# «unknown» — не подозрение, а fail-open: неизвестные адреса, IPv6 и
+# любые сбои GeoIP означают «клиент не ограничивается».
+
+CLASS_MOBILE = "mobile"
+CLASS_NON_MOBILE = "non_mobile"
+CLASS_UNKNOWN = "unknown"
+
+#: кэш классификации — LRU, известные держатся сутки, неизвестные 5 минут,
+#: чтобы тик (30 с) не дёргал GeoIP по каждому адресу заново
+_CLASS_LRU_SIZE = 65536
+_CLASS_KNOWN_TTL = timedelta(hours=24)
+_CLASS_UNKNOWN_TTL = timedelta(minutes=5)
+#: потолок свежих GeoIP-запросов за один вызов (один тик синхронизации)
+CLASSIFY_MAX_LOOKUPS_PER_TICK = 20
+
+from collections import OrderedDict
+
+_class_cache: "OrderedDict[str, tuple]" = OrderedDict()
+
+
+def _is_valid_ipv4(ip: str) -> bool:
+    import ipaddress
+
+    try:
+        return isinstance(ipaddress.ip_address(ip), ipaddress.IPv4Address)
+    except ValueError:
+        return False
+
+
+def _class_cached(ip: str, now: datetime) -> Optional[str]:
+    """Класс из LRU-кэша, если запись ещё жива; протухшая удаляется."""
+    rec = _class_cache.get(ip)
+    if rec is None:
+        return None
+    cls, cached_at = rec
+    ttl = _CLASS_KNOWN_TTL if cls in (CLASS_MOBILE, CLASS_NON_MOBILE) else _CLASS_UNKNOWN_TTL
+    if now - cached_at >= ttl:
+        del _class_cache[ip]
+        return None
+    _class_cache.move_to_end(ip)
+    return cls
+
+
+def _class_remember(ip: str, cls: str, now: datetime) -> None:
+    _class_cache[ip] = (cls, now)
+    _class_cache.move_to_end(ip)
+    while len(_class_cache) > _CLASS_LRU_SIZE:
+        _class_cache.popitem(last=False)
+
+
+def _classify_metadata(meta: Optional[IPMetadata]) -> str:
+    """IPMetadata → класс. Приватный адрес за CDN не бывает клиентом —
+    считаем неизвестным, чтобы случайная запись не ограничила кого-то."""
+    if meta is None or meta.country_code == "PRIVATE":
+        return CLASS_UNKNOWN
+    return CLASS_MOBILE if meta.is_mobile else CLASS_NON_MOBILE
+
+
+async def classify_mobile_ips(ips, max_lookups: int = CLASSIFY_MAX_LOOKUPS_PER_TICK) -> Dict[str, str]:
+    """Классифицировать адреса: mobile / non_mobile / unknown.
+
+    Только CLASS_NON_MOBILE — основание для ограничений CDN-политики.
+    IPv6, невалидные и классифицированные как неизвестные возвращаются
+    как unknown и ограничений не получают. Свежих GeoIP-запросов не больше
+    max_lookups за вызов: остаток отвечается unknown и догадается на
+    следующих тиках.
+    """
+    now = datetime.utcnow()
+    results: Dict[str, str] = {}
+    fresh = []
+    for raw in ips:
+        ip = str(raw).strip()
+        if ip in results:
+            continue
+        if not _is_valid_ipv4(ip):
+            results[ip] = CLASS_UNKNOWN
+            continue
+        cached = _class_cached(ip, now)
+        if cached is not None:
+            results[ip] = cached
+        else:
+            fresh.append(ip)
+
+    quota = max(0, int(max_lookups))
+    service = get_geoip_service()
+    for ip in fresh:
+        if quota <= 0:
+            results[ip] = CLASS_UNKNOWN
+            continue
+        quota -= 1
+        try:
+            meta = await service.lookup(ip)
+            cls = _classify_metadata(meta)
+        except Exception:
+            # GeoIP недоступен — fail-open, адрес не ограничиваем
+            cls = CLASS_UNKNOWN
+        _class_remember(ip, cls, now)
+        results[ip] = cls
+    return results
+
+
+def _classify_clear_cache() -> None:
+    """Тестовый хук: сбросить LRU-кэш классификации."""
+    _class_cache.clear()

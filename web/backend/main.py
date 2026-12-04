@@ -32,6 +32,7 @@ from web.backend.core.rate_limit import limiter
 from web.backend.core.update_checker import get_latest_version
 from web.backend.api.v2 import auth, users, nodes, analytics, violations, hosts, websocket
 from web.backend.api.v2 import node_shaper as node_shaper_api
+from web.backend.api.v2 import cdn_policy as cdn_policy_api
 from web.backend.api.v2 import settings as settings_api
 from web.backend.api.v2 import diagnostics as diagnostics_api
 from web.backend.api.v2 import admins as admins_api, roles as roles_api
@@ -699,6 +700,12 @@ async def lifespan(app: FastAPI):
                     from web.backend.core.ip_guard import loop as _ip_guard_loop
                     _bg("ip_trial_guard", _ip_guard_loop())
 
+                    # CDN-политика: тик догоняет правила и allowlist до нод.
+                    # Живые адреса читаются из памяти коллектора, поэтому
+                    # тик имеет смысл только там, где он работает.
+                    from web.backend.core.cdn_policy import tick_loop as _cdn_policy_loop
+                    _bg("cdn_policy_sync", _cdn_policy_loop())
+
                 # ── Services for all modes ──
                 async def _maintenance_loop():
                     while True:
@@ -1162,6 +1169,7 @@ def create_app() -> FastAPI:
         app.include_router(users.router, prefix="/api/v2/users", tags=["users"])
         app.include_router(nodes.router, prefix="/api/v2/nodes", tags=["nodes"])
         app.include_router(node_shaper_api.router, prefix="/api/v2/nodes", tags=["nodes"])
+        app.include_router(cdn_policy_api.router, prefix="/api/v2/cdn-policy", tags=["cdn-policy"])
         app.include_router(analytics.router, prefix="/api/v2/analytics", tags=["analytics"])
         app.include_router(violations.router, prefix="/api/v2/violations", tags=["violations"])
         app.include_router(hosts.router, prefix="/api/v2/hosts", tags=["hosts"])

@@ -33,6 +33,7 @@ export const ROUTE_LABEL_KEYS: Record<string, string> = {
   settings: 'nav.settings',
   support: 'nav.bedolaga.support',
   dns: 'nav.dns',
+  'cdn-policy': 'nav.cdnPolicy',
   bscheck: 'nav.bscheck',
   finance: 'nav.finance',
   bedolaga: 'nav.bedolagaGroup',

@@ -356,8 +356,485 @@ def build_disable_script() -> str:
     return "\n".join(lines)
 
 
+# ── CDN-политика: та же программа, но на lo ──────────────────────
+#
+# Клиенты за CDN видны ядру только по адресу-метке fd00:1::…, который nginx
+# назначает соединению с Xray (proxy_bind). Установка на lo полностью своя:
+# отдельная bpffs, свои карты, свой fq — с установкой на eth0 не пересекается.
+
+CDN_PIN_DIR = "/run/rwshaper-lo"
+#: Метка своего fq в корне lo: по ней при снятии понятно, что снимать его — нам
+CDN_ROOT_HANDLE = "7278:"
+
+MAX_CDN_RULES = 64          # размер карты rws_cdn_rules
+CDN_ACTIONS = {"shape": 1, "drop": 2}
+
+#: Режимы drop: reject — REJECT с RST в netfilter (раздел 9 ТЗ), silent — TC_ACT_SHOT
+CDN_DROP_MODES = ("reject", "silent")
+
+
+def cdn_label_key(ip: str) -> Optional[bytes]:
+    """Метка клиента за CDN: fd00:1::A:B:C:D, где каждый октет IPv4 записан
+    десятичными цифрами, но читается как шестнадцатеричная группа — так строит
+    метку nginx-карта, а ядро разбирает текст как hex. IPv6 метки не получает."""
+    try:
+        addr = ipaddress.ip_address(str(ip).strip())
+    except ValueError:
+        return None
+    if addr.version != 4:
+        return None
+    return struct.pack(">8H", 0xFD00, 1, 0, 0, *(int(o, 16) for o in str(addr).split(".")))
+
+
+def parse_cdn_policy(raw_rules: Iterable) -> tuple:
+    """Правила CDN-политики → ({порт: (action, rate_kbit)}, пропущено).
+
+    action только shape или drop; у drop скорости нет. Дубль порта — последняя
+    запись wins. В скрипты попадают только проверенные числа и строки.
+    """
+    rules: Dict[int, tuple] = {}
+    skipped = 0
+    for item in raw_rules or []:
+        try:
+            port = int(item.get("port"))
+            action = str(item.get("action", "")).strip().lower()
+            rate = int(item.get("rate_kbit") or 0)
+        except (AttributeError, TypeError, ValueError):
+            skipped += 1
+            continue
+        if not 1 <= port <= 65535 or action not in CDN_ACTIONS:
+            skipped += 1
+            continue
+        if action == "shape" and not 1 <= rate <= MAX_KBIT:
+            skipped += 1
+            continue
+        rules[port] = (action, rate if action == "shape" else 0)
+    if len(rules) > MAX_CDN_RULES:
+        skipped += len(rules) - MAX_CDN_RULES
+        rules = dict(sorted(rules.items())[:MAX_CDN_RULES])
+    return rules, skipped
+
+
+def parse_cdn_clients(raw_ips: Iterable) -> tuple:
+    """IPv4-адреса allowlist → ({ip, ...}, пропущено).
+
+    Невалидные, IPv6 и дубли пропускаются и считаются. Клиентов не больше
+    MAX_PERSONAL — размера карты rws_cdn_clients.
+    """
+    clients = set()
+    skipped = 0
+    for item in raw_ips or []:
+        try:
+            addr = ipaddress.ip_address(str(item).strip())
+        except (TypeError, ValueError):
+            skipped += 1
+            continue
+        if addr.version != 4:
+            skipped += 1
+            continue
+        ip = str(addr)
+        if ip in clients:
+            skipped += 1
+            continue
+        clients.add(ip)
+    if len(clients) > MAX_PERSONAL:
+        skipped += len(clients) - MAX_PERSONAL
+        clients = set(sorted(clients)[:MAX_PERSONAL])
+    return clients, skipped
+
+
+def encode_cdn_rule(action: str, rate_kbit: int) -> bytes:
+    """Значение карты rws_cdn_rules: байт/с в обе стороны и действие."""
+    rate = _bytes_per_sec(rate_kbit) if action == "shape" else 0
+    return struct.pack("<3Q", rate, rate, CDN_ACTIONS[action])
+
+
+def encode_cdn_personal(kbit: int) -> bytes:
+    """Персональный лимит в картах lo — раскладка та же, что у rws_personal."""
+    return encode_personal(kbit)
+
+
+_CDN_IFACE = ["IFACE=lo"]
+
+# Установка упала после того, как мы поставили свой fq в корень lo, — вернуть
+# корень ядру: fq без программы ничего не режет, а ноду оставим как нашли
+_CDN_ROLLBACK = [
+    'NEWROOT=""',
+    "trap 'RC=$?; if [ \"$RC\" -ne 0 ] && [ -n \"$NEWROOT\" ]; then "
+    "tc qdisc del dev lo root 2>/dev/null || true; echo \"ROOT=rolled_back\"; fi' EXIT",
+]
+
+
+def _cdn_root_lines() -> List[str]:
+    return [
+        # fq выдерживает назначенное пакету время отправки. Ставим только
+        # поверх штатной noqueue; чужой корень не заменяем и не работаем поверх
+        'ROOT=$(tc qdisc show dev "$IFACE" | awk \'$4 == "root" {print $2, $3; exit}\')',
+        'KIND=${ROOT%% *}; HANDLE=${ROOT#* }',
+        f'if [ "$KIND" = fq ] && [ "$HANDLE" = "{CDN_ROOT_HANDLE}" ]; then',
+        '  echo "ROOT=kept:fq"',
+        'elif [ "$KIND" = "noqueue" ]; then',
+        f'  tc qdisc replace dev "$IFACE" root handle {CDN_ROOT_HANDLE} fq',
+        "  NEWROOT=1",
+        '  echo "ROOT=installed:noqueue"',
+        "else",
+        '  echo "ERROR=$IFACE has a foreign root qdisc: $KIND $HANDLE"; exit 1',
+        "fi",
+    ]
+
+
+def _cdn_rule_updates(rules: Dict[int, tuple], drop_mode: str) -> List[str]:
+    lines = []
+    for port in sorted(rules):
+        action, kbit = rules[port]
+        if action == "drop" and drop_mode == "reject":
+            # tc ingress раньше netfilter: SHOT проглотил бы SYN до REJECT
+            continue
+        lines.append(
+            f"bpftool map update pinned {CDN_PIN_DIR}/maps/rws_cdn_rules "
+            f"key hex {_hex(struct.pack('<H', port))} value hex {_hex(encode_cdn_rule(action, kbit))}"
+        )
+    return lines
+
+
+def _cdn_client_updates(clients: Iterable[str]) -> List[str]:
+    return [
+        f"bpftool map update pinned {CDN_PIN_DIR}/maps/rws_cdn_clients "
+        f"key hex {_hex(cdn_label_key(ip))} value hex 01"
+        for ip in sorted(clients)
+    ]
+
+
+def _cdn_personal_updates(personal: Dict[str, int]) -> List[str]:
+    lines = []
+    for ip, kbit in sorted(personal.items()):
+        label = cdn_label_key(ip)
+        if label is None:
+            continue
+        lines.append(
+            f"bpftool map update pinned {CDN_PIN_DIR}/maps/rws_personal "
+            f"key hex {_hex(label)} value hex {_hex(encode_cdn_personal(kbit))}"
+        )
+    return lines
+
+
+def build_cdn_apply_script(rules: Dict[int, tuple], clients: Iterable[str],
+                           personal: Optional[Dict[str, int]] = None,
+                           drop_mode: str = "reject") -> str:
+    """Поставить CDN-политику на lo заново: своя bpffs, свой fq, свои фильтры.
+
+    Прежняя установка на lo снимается целиком; установка на eth0 и чужие
+    qdisc/фильтры не трогаются. Исполняется через _run_hostnet.
+    """
+    personal = personal or {}
+    clients = list(clients)
+    lines = ["set -e", *_CDN_IFACE, *_HAD, *_CDN_ROLLBACK]
+    lines += [
+        # Без IPv6 на lo адресов-меток не будет — дальше идти бессмысленно
+        'if [ "$(cat /proc/sys/net/ipv6/conf/lo/disable_ipv6 2>/dev/null)" != "0" ]; then',
+        '  echo "ERROR=ipv6 disabled on lo"; exit 1',
+        "fi",
+        # Адреса-метки живут на lo; юнит cdn-label-route.service делает то же постоянно
+        "ip -6 route replace local fd00:1::/64 dev lo",
+    ]
+    lines += _remove_filters(strict=True)
+    lines += [
+        # Своя bpffs: смонтирована — чистим прошлые пины, нет — монтируем
+        f"if mountpoint -q {CDN_PIN_DIR}; then rm -rf {CDN_PIN_DIR}/progs {CDN_PIN_DIR}/maps; "
+        f"else mkdir -p {CDN_PIN_DIR} && mount -t bpf bpf {CDN_PIN_DIR}; fi",
+        *_cdn_root_lines(),
+        f"bpftool prog loadall {BPF_OBJECT} {CDN_PIN_DIR}/progs type classifier pinmaps {CDN_PIN_DIR}/maps",
+        # На lo L2-заголовок как у Ethernet; общий лимит и штрафы выключены
+        f"bpftool map update pinned {CDN_PIN_DIR}/maps/rws_cfg key hex 00 00 00 00 "
+        f"value hex {_hex(encode_cfg(DISABLED, 14))}",
+        *_cdn_rule_updates(rules, drop_mode),
+        *_cdn_client_updates(clients),
+        *_cdn_personal_updates(personal),
+        # Чужой clsact годится как есть: пересоздание снесло бы его фильтры
+        "if ! tc qdisc show dev \"$IFACE\" | grep -q '^qdisc clsact '; then",
+        "  if tc qdisc show dev \"$IFACE\" | grep -q '^qdisc ingress '; then",
+        '    echo "ERROR=$IFACE has an ingress qdisc, clsact cannot be added"; exit 1',
+        "  fi",
+        '  tc qdisc add dev "$IFACE" clsact',
+        "fi",
+        f'tc filter add dev "$IFACE" egress pref {SHAPER_PREF} bpf da pinned {CDN_PIN_DIR}/progs/rws_egress',
+        f'tc filter add dev "$IFACE" ingress pref {SHAPER_PREF} bpf da pinned {CDN_PIN_DIR}/progs/rws_ingress',
+        f'echo "RULES={len(rules)}"',
+        f'echo "CLIENTS={len(clients)}"',
+        f'echo "PERSONAL={len(personal)}"',
+        'echo "ACTIVE=1"',
+    ]
+    return "\n".join(lines)
+
+
+def build_cdn_update_script(rules_set: Dict[int, tuple], rules_del: Iterable[int],
+                            clients_set: Iterable[str], clients_del: Iterable[str],
+                            personal_set: Optional[Dict[str, int]] = None,
+                            personal_del: Iterable[str] = (),
+                            drop_mode: str = "reject") -> str:
+    """Поменять CDN-политику, не перезагружая программу и не рвя трафик.
+
+    Пинов нет (агент перезапускался) — RELOAD=1 и код 3, нужна полная
+    установка. Порт с action=drop в режиме reject из карты удаляется:
+    tc ingress раньше netfilter, иначе SHOT проглотил бы SYN до REJECT.
+    """
+    lines = [
+        "set -e",
+        f'[ -e {CDN_PIN_DIR}/maps/rws_cdn_rules ] || {{ echo "RELOAD=1"; exit {RELOAD_EXIT}; }}',
+    ]
+    deleted = set(rules_del)
+    for port in sorted(rules_set):
+        action, kbit = rules_set[port]
+        if action == "drop" and drop_mode == "reject":
+            deleted.add(port)
+            continue
+        lines.append(
+            f"bpftool map update pinned {CDN_PIN_DIR}/maps/rws_cdn_rules "
+            f"key hex {_hex(struct.pack('<H', port))} value hex {_hex(encode_cdn_rule(action, kbit))}"
+        )
+    lines += [
+        f"bpftool map delete pinned {CDN_PIN_DIR}/maps/rws_cdn_rules "
+        f"key hex {_hex(struct.pack('<H', port))} 2>/dev/null || true"
+        for port in sorted(deleted)
+    ]
+    lines += _cdn_client_updates(clients_set)
+    lines += [
+        f"bpftool map delete pinned {CDN_PIN_DIR}/maps/rws_cdn_clients "
+        f"key hex {_hex(cdn_label_key(ip))} 2>/dev/null || true"
+        for ip in sorted(clients_del)
+    ]
+    lines += _cdn_personal_updates(personal_set or {})
+    lines += [
+        f"bpftool map delete pinned {CDN_PIN_DIR}/maps/rws_personal "
+        f"key hex {_hex(label)} 2>/dev/null || true"
+        for ip in sorted(personal_del)
+        for label in [cdn_label_key(ip)]
+        if label is not None
+    ]
+    lines.append('echo "UPDATED=1"')
+    return "\n".join(lines)
+
+
+def build_cdn_disable_script() -> str:
+    """Снять CDN-политику и вернуть lo как было. Чужое не трогается.
+
+    Маршрут fd00:1::/64 остаётся: его ставит и юнит cdn-label-route.service.
+    """
+    lines = ["set -e", *_CDN_IFACE, *_HAD, *_remove_filters(strict=False)]
+    lines += [
+        # Корень снимаем, только если fq ставили мы: ядро вернёт noqueue
+        'if [ "$(tc qdisc show dev "$IFACE" | awk \'$4 == "root" {print $3; exit}\')" '
+        f'= "{CDN_ROOT_HANDLE}" ]; then',
+        '  tc qdisc del dev "$IFACE" root',
+        '  echo "ROOT=restored"',
+        "fi",
+        # clsact мог быть нашим. Если после нас на нём пусто — убираем
+        'if [ -n "$HAD" ] && [ -z "$(tc filter show dev "$IFACE" egress 2>/dev/null)" ] '
+        '&& [ -z "$(tc filter show dev "$IFACE" ingress 2>/dev/null)" ]; then',
+        '  tc qdisc del dev "$IFACE" clsact 2>/dev/null || true',
+        "fi",
+        f"if mountpoint -q {CDN_PIN_DIR}; then umount {CDN_PIN_DIR}; fi",
+        'echo "ACTIVE=0"',
+    ]
+    return "\n".join(lines)
+
+
+def build_cdn_personal_update_script(to_set: Dict[str, int], to_delete: Iterable[str]) -> str:
+    """Персональные лимиты в картах lo (мягкая блокировка для клиентов за CDN).
+
+    Пинов нет (CDN-политика не установлена) — пропуск: лимиты применит
+    ближайшая полная установка, состояние агент помнит сам.
+    """
+    lines = [
+        "set -e",
+        f'if [ ! -e {CDN_PIN_DIR}/maps/rws_personal ]; then echo "SKIP=1"; exit 0; fi',
+        *_cdn_personal_updates(to_set),
+    ]
+    lines += [
+        f"bpftool map delete pinned {CDN_PIN_DIR}/maps/rws_personal "
+        f"key hex {_hex(label)} 2>/dev/null || true"
+        for ip in sorted(to_delete)
+        for label in [cdn_label_key(ip)]
+        if label is not None
+    ]
+    lines.append('echo "UPDATED=1"')
+    return "\n".join(lines)
+
+
+# ── Drop: REJECT с RST вместо молчания (раздел 9 ТЗ) ──────────────
+#
+# Тихий drop (TC_ACT_SHOT) отбрасывает SYN от nginx к Xray молча, и nginx
+# ждёт proxy_connect_timeout. REJECT с tcp-reset на lo даёт ECONNREFUSED
+# сразу: nginx отвечает CDN ответом 502 без ожидания. Скрипты исполняются
+# через _run_shell — бинарниками хоста, в образе агента их нет.
+
+CDN_DROP_SET = "rws-cdn-drop"
+
+_DROP_RULE = ("-i lo -p tcp -m set --match-set rws-cdn-drop src,dst "
+              "-j REJECT --reject-with tcp-reset")
+
+
+def cdn_label_text(ip: str) -> Optional[str]:
+    """Текстовая форма метки для ipset/ip6tables: fd00:1::A:B:C:D."""
+    label = cdn_label_key(ip)
+    return str(ipaddress.IPv6Address(label)) if label is not None else None
+
+
+def _drop_tools(plain: bool) -> List[str]:
+    return ["ip6tables"] if plain else ["ipset", "ip6tables"]
+
+
+def _drop_need_lines(plain: bool) -> List[str]:
+    # Без бинарников хоста drop в режиме reject невозможен; молчаливого
+    # отката на DROP нет — панель должна увидеть ошибку
+    return [
+        f'command -v {tool} >/dev/null 2>&1 || {{ echo "ERROR=no ipset/ip6tables"; exit 1; }}'
+        for tool in _drop_tools(plain)
+    ]
+
+
+def _drop_pairs(pairs: Iterable[tuple]) -> List[tuple]:
+    """(текст метки, порт) — только проверенные адреса и числа из парсеров."""
+    out = []
+    for ip, port in sorted(set(pairs)):
+        label = cdn_label_text(ip)
+        if label is not None:
+            out.append((label, int(port)))
+    return out
+
+
+def _drop_rule_lines() -> List[str]:
+    """Правило REJECT первым в INPUT: ufw принимает весь lo раньше."""
+    return [
+        f'RULE="{_DROP_RULE}"',
+        "if ip6tables -C INPUT $RULE 2>/dev/null; then",
+        # После ufw reload правило может оказаться не первым — переставить
+        "  FIRST=$(ip6tables -S INPUT 2>/dev/null | sed -n '2p')",
+        '  case "$FIRST" in',
+        f"    *{CDN_DROP_SET}*) : ;;",
+        "    *) ip6tables -D INPUT $RULE && ip6tables -I INPUT 1 $RULE ;;",
+        "  esac",
+        "else",
+        "  ip6tables -I INPUT 1 $RULE",
+        "fi",
+    ]
+
+
+def _drop_plain_rule(label: str, port: int) -> str:
+    return (f"-i lo -s {label} -p tcp --dport {port} "
+            f"-j REJECT --reject-with tcp-reset")
+
+
+def build_cdn_drop_apply_script(pairs: Iterable[tuple], plain: bool = False) -> str:
+    """Поставить drop для пар (клиент, порт с action=drop) заново.
+
+    Идемпотентно: набор заменяется целиком через swap, правило проверяется
+    -C и при необходимости переставляется на первую позицию. Чужие правила
+    и наборы не трогаются.
+    """
+    lines = ["set -e", *_drop_need_lines(plain)]
+    if plain:
+        # Запасной вариант без ipset: правило на каждую пару (метка, порт).
+        # Только по явной настройке — на сотнях клиентов масштабируется плохо
+        lines += [
+            f"ip6tables -C INPUT {_drop_plain_rule(label, port)} 2>/dev/null || "
+            f"ip6tables -I INPUT 1 {_drop_plain_rule(label, port)}"
+            for label, port in _drop_pairs(pairs)
+        ]
+    else:
+        tmp = f"{CDN_DROP_SET}-tmp"
+        lines += [
+            f"ipset create {CDN_DROP_SET} hash:ip,port family inet6 -exist",
+            f"ipset create {tmp} hash:ip,port family inet6 -exist",
+            f"ipset flush {tmp}",
+        ]
+        lines += [
+            f"ipset add {tmp} {label},tcp:{port} -exist"
+            for label, port in _drop_pairs(pairs)
+        ]
+        lines += [
+            f"ipset swap {tmp} {CDN_DROP_SET}",
+            f"ipset destroy {tmp}",
+            *_drop_rule_lines(),
+        ]
+    lines.append('echo "ACTIVE=1"')
+    return "\n".join(lines)
+
+
+def build_cdn_drop_update_script(pairs_add: Iterable[tuple], pairs_del: Iterable[tuple],
+                                 plain: bool = False) -> str:
+    """Инкремент drop-части: add -exist / del -exist, правило остаётся первым."""
+    lines = ["set -e", *_drop_need_lines(plain)]
+    if plain:
+        lines += [
+            f"ip6tables -C INPUT {_drop_plain_rule(label, port)} 2>/dev/null || "
+            f"ip6tables -I INPUT 1 {_drop_plain_rule(label, port)}"
+            for label, port in _drop_pairs(pairs_add)
+        ]
+        lines += [
+            f"ip6tables -D INPUT {_drop_plain_rule(label, port)} 2>/dev/null || true"
+            for label, port in _drop_pairs(pairs_del)
+        ]
+    else:
+        lines += [
+            f"ipset add {CDN_DROP_SET} {label},tcp:{port} -exist"
+            for label, port in _drop_pairs(pairs_add)
+        ]
+        lines += [
+            f"ipset del {CDN_DROP_SET} {label},tcp:{port} -exist"
+            for label, port in _drop_pairs(pairs_del)
+        ]
+        lines += _drop_rule_lines()
+    lines.append('echo "UPDATED=1"')
+    return "\n".join(lines)
+
+
+def build_cdn_drop_disable_script(pairs: Iterable[tuple] = (), plain: bool = False) -> str:
+    """Снять drop: своё правило и свой набор. Отсутствие бинарников не мешает."""
+    lines = ["set -e"]
+    if plain:
+        lines += [
+            f"ip6tables -D INPUT {_drop_plain_rule(label, port)} 2>/dev/null || true"
+            for label, port in _drop_pairs(pairs)
+        ]
+    else:
+        lines += [
+            "if command -v ip6tables >/dev/null 2>&1; then "
+            f"ip6tables -D INPUT {_DROP_RULE} 2>/dev/null || true; fi",
+            "if command -v ipset >/dev/null 2>&1; then "
+            f"ipset destroy {CDN_DROP_SET} 2>/dev/null || true; fi",
+        ]
+    lines.append('echo "ACTIVE=0"')
+    return "\n".join(lines)
+
+
+def build_cdn_drop_ensure_script() -> str:
+    """Правило REJECT на первой позиции INPUT; no-op, если всё на месте.
+
+    ufw reload перестраивает цепочки и может отодвинуть наше правило ниже
+    своих — тогда RST перестаёт доходить до nginx. Вызывается периодически,
+    пока drop активен; без бинарников и набора тихо выходит.
+    """
+    lines = [
+        "set -e",
+        "command -v ipset >/dev/null 2>&1 || exit 0",
+        "command -v ip6tables >/dev/null 2>&1 || exit 0",
+        f"ipset list {CDN_DROP_SET} >/dev/null 2>&1 || exit 0",
+        *_drop_rule_lines(),
+        'echo "ENSURED=1"',
+    ]
+    return "\n".join(lines)
+
+
 #: Дамп карты штрафов; своя bpffs видна только контейнеру агента
 PENALTIES_DUMP = f"bpftool -j map dump pinned {PIN_DIR}/maps/rws_penalties"
+
+#: Дамп карт состояний клиентов (общая eth0 и CDN на lo) для контроля часов;
+#: разделитель === отделяет два JSON-массива bpftool (раздел 13.5 ТЗ)
+QUEUE_LAG_DUMP = (
+    f"bpftool -j map dump pinned {PIN_DIR}/maps/rws_clients 2>/dev/null; echo ===; "
+    f"bpftool -j map dump pinned {CDN_PIN_DIR}/maps/rws_cdn_states 2>/dev/null"
+)
 
 
 def _raw_bytes(value) -> bytes:
@@ -398,6 +875,37 @@ def parse_penalties(output: str, now_mono_ns: int, now_wall: float) -> List[dict
             "bytes": total,
         })
     return events
+
+
+def parse_queue_lag(output: str, now_mono_ns: int) -> Optional[float]:
+    """Максимум (down_last − now) по всем состояниям клиентов, секунды.
+
+    Часы монотонные (bpf_ktime_get_ns): значение больше горизонта (2 с) —
+    аномалия, которую панель показывает бейджем (раздел 13.5 ТЗ).
+    Отставшие часы дают 0; пустые или битые дампы — None (нет данных,
+    это не аномалия). down_last — первый u64 значения записи.
+    """
+    import json
+
+    best: Optional[int] = None
+    for part in output.split("\n===\n"):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            items = json.loads(part)
+        except ValueError:
+            continue
+        for item in items if isinstance(items, list) else []:
+            try:
+                (down_last,) = struct.unpack("<Q", _raw_bytes(item["value"])[:8])
+            except (KeyError, TypeError, ValueError, struct.error):
+                continue
+            if best is None or down_last > best:
+                best = down_last
+    if best is None:
+        return None
+    return max(0.0, (best - now_mono_ns) / 1e9)
 
 
 def parse_report(output: str) -> Dict[str, str]:

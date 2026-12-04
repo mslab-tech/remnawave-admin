@@ -157,6 +157,7 @@
     "fleet": "Fleet",
     "hosts": "Hosts",
     "dns": "DNS",
+    "cdnPolicy": "CDN Policies",
     "bscheck": "BS-Check",
     "violations": "Violations",
     "blocking": "Blocking",
@@ -2530,7 +2531,8 @@
       "public": "Public API",
       "reputation": "IP reputation",
       "session": "Sessions",
-      "support_event": "Support events"
+      "support_event": "Support events",
+      "cdn_policy": "CDN policy"
     },
     "actions": {
       "create": "Create",
@@ -2844,7 +2846,8 @@
         "access_policy": "Access policy updated",
         "api_key": "API key updated",
         "webhook": "Webhook updated",
-        "config_profile": "Config profile updated"
+        "config_profile": "Config profile updated",
+        "cdn_policy": "CDN policy updated"
       },
       "delete": {
         "user": "User deleted",
@@ -2885,7 +2888,8 @@
         "user": "User traffic reset"
       },
       "sync": {
-        "system": "System sync"
+        "system": "System sync",
+        "cdn_policy": "Forced CDN policy sync"
       },
       "change_password": {
         "admin": "Password changed",
@@ -6893,6 +6897,93 @@
     "deleted": "Record deleted",
     "deleteTitle": "Delete record?",
     "deleteConfirm": "Delete {{type}} record \"{{name}}\"? This cannot be undone."
+  },
+  "cdnPolicy": {
+    "title": "CDN Policies",
+    "subtitle": "Speed shaping and instant drop of confirmed non-mobile clients on CDN inbounds",
+    "enabledSwitch": "Policy active",
+    "syncNow": "Sync now",
+    "save": "Save changes",
+    "resetAll": "Reset all",
+    "noNodes": "No nodes with CDN inbounds (listen ::1)",
+    "nothingFound": "Nothing matches the filter",
+    "clientsBadge": "{{count}} IPs",
+    "kpi": {
+      "nodes": "CDN nodes (v1.10+)",
+      "nodesOutdated": "{{count}} node(s) need an agent update",
+      "rules": "Active rules",
+      "rulesSplit": "{{shape}} shape · {{drop}} drop",
+      "allowlist": "Clients in Allowlist",
+      "allowlistHint": "Non-mobile IPv4 seen in 5 min",
+      "sync": "Sync status",
+      "syncOk": "Synchronized",
+      "syncErrors": "Errors / anomalies",
+      "lastTick": "Last reply: {{ago}}"
+    },
+    "filter": {
+      "search": "Search by node name, port or tag..."
+    },
+    "tabs": {
+      "all": "All nodes ({{count}})",
+      "rules": "With active rules ({{count}})",
+      "errors": "With errors ({{count}})"
+    },
+    "node": {
+      "inboundsOnLo": "{{count}} inbound(s) on ::1",
+      "ok": "CDN: OK",
+      "okAt": "Last agent reply: {{ago}}",
+      "noStatus": "CDN: no data",
+      "queueLag": "Queue anomaly (+{{lag}} s)",
+      "ips": "IPs ({{count}})",
+      "lockedHint": "Agent update to {{version}}+ required: this version does not support the set_cdn_policy command and traffic marking on lo."
+    },
+    "table": {
+      "inbound": "Inbound / Port",
+      "mode": "Mode",
+      "rate": "Speed limit",
+      "clients": "Clients"
+    },
+    "mode": {
+      "shape": "Shape",
+      "drop": "Drop"
+    },
+    "rate": {
+      "unit": "kbit/s",
+      "unitM": "Mbit/s",
+      "dropNote": "TCP RST blocking"
+    },
+    "ips": {
+      "title": "{{name}} — Allowlist ({{count}} IPv4)",
+      "search": "Filter by IPv4 or fd00:1::... label",
+      "empty": "No active non-mobile IPs in the last 5 minutes",
+      "colIp": "Real IPv4",
+      "colLabel": "IPv6 label on lo",
+      "colInbound": "Inbound",
+      "colAction": "Action",
+      "actionShape": "Shape {{rate}} kbit/s",
+      "actionDrop": "Drop (TCP RST)",
+      "noRule": "No rule",
+      "class": {
+        "mobile": "Mobile",
+        "non_mobile": "Non-mobile",
+        "unknown": "Unknown"
+      }
+    },
+    "reset": {
+      "title": "Reset all CDN policies?",
+      "description": "All inbound checkboxes on all nodes will be cleared. Once saved, the empty policy will remove shaping and drop rules on the lo interface.",
+      "confirm": "Reset all"
+    },
+    "memo": {
+      "title": "How CDN policies work:",
+      "failOpen": "Fail-open: limits apply only to confirmed non-mobile IPv4. Mobile carriers, unknown addresses and IPv6 pass without limits.",
+      "pingDrop": "Ping check in Drop mode (Happ / INCY): instant n/a status appears only with the \"Via proxy\" (GET/HEAD) check. In TCP and ICMP modes the client pings the CDN node itself, so n/a will not appear."
+    },
+    "toast": {
+      "saved": "Policy saved and sent to agents",
+      "syncSent": "Forced sync sent to all nodes",
+      "resetDraft": "All rules cleared. Click \"Save changes\" to apply."
+    }
   },
   "finance": {
     "title": "Finance",

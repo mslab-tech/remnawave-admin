@@ -105,7 +105,8 @@ describe('Sidebar', () => {
     expect(routes.indexOf('/')).toBeGreaterThan(routes.indexOf('/resources'))
     // Пункты, которых не было в сохранённом порядке, никуда не делись — и
     // остались в родной секции (рядом с соседом по меню), а не съехали в конец
-    expect(routes.indexOf('/dns')).toBe(1)
+    expect(routes.indexOf('/cdn-policy')).toBe(1)
+    expect(routes.indexOf('/dns')).toBe(2)
     expect(routes.indexOf('/dns')).toBeLessThan(routes.indexOf('/'))
     expect(routes).toContain('/settings')
   })
