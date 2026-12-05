@@ -22,7 +22,7 @@ if str(AGENT_ROOT) not in sys.path:
 from src import shaper as agent_shaper  # noqa: E402
 
 from shared import geoip  # noqa: E402
-from web.backend.api.v2.cdn_policy import PolicyIn, label_for_ip  # noqa: E402
+from web.backend.api.v2.cdn_policy import PolicyIn, get_node_ips, label_for_ip  # noqa: E402
 from web.backend.core import cdn_policy  # noqa: E402
 
 NODE = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
@@ -128,6 +128,84 @@ class TestAgentVersion:
     ])
     def test_supports(self, version, ok):
         assert cdn_policy.supports(version) is ok
+
+
+class TestNodeIps:
+    @pytest.mark.asyncio
+    async def test_only_returns_activity_from_cdn_inbounds(self, monkeypatch):
+        from web.backend.api.v2 import cdn_policy as api
+        from web.backend.api.v2 import collector
+        from web.backend.core import api_helper
+
+        monkeypatch.setattr(api, "check_access", AsyncMock(return_value=True))
+        monkeypatch.setattr(api_helper, "fetch_nodes_from_api", AsyncMock(return_value=[{
+            "uuid": NODE,
+            "configProfile": {"activeInbounds": [
+                {"tag": "cdn-in", "rawInbound": {"listen": "::1", "port": 14446}},
+                {"tag": "direct-in", "rawInbound": {"listen": "0.0.0.0", "port": 443}},
+            ]},
+        }]))
+        monkeypatch.setattr(collector, "cdn_live_ips", lambda: {NODE: {
+            "cdn-in": ["2.2.2.2"],
+            "direct-in": ["3.3.3.3"],
+        }})
+        monkeypatch.setattr(collector, "cdn_live_user_ids", lambda: {NODE: {
+            "cdn-in": {"2.2.2.2": ["user-1"]},
+            "direct-in": {"3.3.3.3": ["user-2"]},
+        }})
+        from shared.database import db_service
+        monkeypatch.setattr(
+            db_service,
+            "get_user_labels_by_uuids",
+            AsyncMock(return_value={"user-1": {"username": "alice", "short_uuid": "a1"}}),
+        )
+        monkeypatch.setattr(
+            geoip, "classify_mobile_ips",
+            AsyncMock(return_value={"2.2.2.2": geoip.CLASS_NON_MOBILE}),
+        )
+        monkeypatch.setattr(cdn_policy, "load", AsyncMock(return_value={"policy": []}))
+
+        result = await get_node_ips(NODE, MagicMock())
+
+        assert [row["ip"] for row in result["ips"]] == ["2.2.2.2"]
+        assert result["counts"]["non_mobile"] == 1
+        assert result["ips"][0]["clients"] == [
+            {"uuid": "user-1", "username": "alice", "short_uuid": "a1"},
+        ]
+        assert result["ips"][0]["client_count"] == 1
+
+    @pytest.mark.asyncio
+    async def test_hides_client_identity_without_users_view(self, monkeypatch):
+        from web.backend.api.v2 import cdn_policy as api
+        from web.backend.api.v2 import collector
+        from web.backend.core import api_helper
+        from shared.database import db_service
+        from web.backend.api.deps import AdminUser
+
+        monkeypatch.setattr(api, "check_access", AsyncMock(return_value=True))
+        monkeypatch.setattr(api_helper, "fetch_nodes_from_api", AsyncMock(return_value=[{
+            "uuid": NODE,
+            "configProfile": {"activeInbounds": [
+                {"tag": "cdn-in", "rawInbound": {"listen": "::1", "port": 14446}},
+            ]},
+        }]))
+        monkeypatch.setattr(collector, "cdn_live_ips", lambda: {NODE: {"cdn-in": ["2.2.2.2"]}})
+        monkeypatch.setattr(collector, "cdn_live_user_ids", lambda: {
+            NODE: {"cdn-in": {"2.2.2.2": ["user-1"]}},
+        })
+        monkeypatch.setattr(geoip, "classify_mobile_ips", AsyncMock(return_value={
+            "2.2.2.2": geoip.CLASS_NON_MOBILE,
+        }))
+        monkeypatch.setattr(cdn_policy, "load", AsyncMock(return_value={"policy": []}))
+        labels = AsyncMock(return_value={})
+        monkeypatch.setattr(db_service, "get_user_labels_by_uuids", labels)
+
+        admin = AdminUser(account_id=1, role="operator", permissions={("nodes", "view")})
+        result = await get_node_ips(NODE, admin)
+
+        assert result["ips"][0]["clients"] == []
+        assert result["ips"][0]["client_count"] == 1
+        labels.assert_not_awaited()
 
 
 class TestClassify:
@@ -397,6 +475,7 @@ class TestCollectorActivity:
     def _reset_collector(self):
         from web.backend.api.v2 import collector
         collector._cdn_activity.clear()
+        collector._cdn_activity_users.clear()
         collector._activity.clear()
         return collector
 
@@ -410,6 +489,21 @@ class TestCollectorActivity:
         collector._note_activity(batch)
         live = collector.cdn_live_ips()
         assert live[NODE]["cdn-in"] == ["1.2.3.4"]
+        assert collector.cdn_live_user_ids()[NODE]["cdn-in"]["1.2.3.4"] == ["u1"]
+
+    def test_multiple_users_can_share_one_client_ip(self):
+        collector = self._reset_collector()
+        from datetime import datetime
+        batch = [
+            {
+                "user_uuid": user_uuid, "ip_address": "1.2.3.4", "node_uuid": NODE,
+                "device_info": {"inbound_tag": "cdn-in"}, "connected_at": datetime.utcnow(),
+            }
+            for user_uuid in ("u1", "u2")
+        ]
+        collector._note_activity(batch)
+        assert collector.cdn_live_ips()[NODE]["cdn-in"] == ["1.2.3.4"]
+        assert collector.cdn_live_user_ids()[NODE]["cdn-in"]["1.2.3.4"] == ["u1", "u2"]
 
     def test_old_activity_is_not_live(self):
         collector = self._reset_collector()

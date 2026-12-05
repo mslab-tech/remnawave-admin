@@ -138,6 +138,24 @@ class UsersMixin:
                 uuid
             )
             return _db_row_to_api_format(row) if row else None
+
+    async def get_user_labels_by_uuids(self, user_uuids: list[str]) -> Dict[str, Dict[str, Optional[str]]]:
+        """Get non-sensitive display labels for a batch of user UUIDs."""
+        if not self.is_connected or not user_uuids:
+            return {}
+        async with self.acquire() as conn:
+            rows = await conn.fetch(
+                select_sql(
+                    USERS_TABLE,
+                    "uuid::text, username, short_uuid",
+                    "WHERE uuid::text = ANY($1::text[])",
+                ),
+                user_uuids,
+            )
+        return {
+            row["uuid"]: {"username": row["username"], "short_uuid": row["short_uuid"]}
+            for row in rows
+        }
     
     async def get_user_uuid_by_email(self, email: str) -> Optional[str]:
         """Находит user_uuid по email. Возвращает UUID или None."""

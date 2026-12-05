@@ -12,6 +12,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { useTranslation } from 'react-i18next'
+import { Link } from 'react-router-dom'
 import { toast } from 'sonner'
 import {
   cdnPolicyApi,
@@ -34,12 +35,13 @@ import {
 import { ConfirmDialog } from '@/components/ConfirmDialog'
 import {
   Gauge, RefreshCw, Save, Search, X, AlertTriangle, Eye, Loader2, Info,
+  ArrowUp, ArrowDown, ArrowUpDown,
 } from '@/components/brand/icons'
 import { cn } from '@/lib/utils'
 
 const MIN_RATE = 64
 const MAX_RATE = 1_000_000
-const RATE_PRESETS = [512, 1024, 2048, 5120]
+const RATE_PRESETS = [64, 128, 256, 512, 1024, 2048, 5120]
 /** Аномалия очереди: max(down_last − now) выше горизонта 2 с (§13.5 ТЗ) */
 const QUEUE_LAG_ANOMALY_S = 2
 
@@ -89,6 +91,7 @@ export default function CdnPolicy() {
   const [search, setSearch] = useState('')
   const [tab, setTab] = useState<'all' | 'rules' | 'errors'>('all')
   const [ipsNode, setIpsNode] = useState<CdnNode | null>(null)
+  const [ipsInbound, setIpsInbound] = useState<string | null>(null)
   const [resetOpen, setResetOpen] = useState(false)
 
   const { data, isLoading } = useQuery({
@@ -379,7 +382,10 @@ export default function CdnPolicy() {
               invalidKeys={invalidKeys}
               onToggle={(port, on) => toggleInbound(node, port, on)}
               onRule={(port, patch) => setRule(node.node_uuid, port, patch)}
-              onShowIps={() => setIpsNode(node)}
+              onShowIps={(inboundTag) => {
+                setIpsNode(node)
+                setIpsInbound(inboundTag ?? null)
+              }}
             />
           ))}
         </div>
@@ -399,7 +405,11 @@ export default function CdnPolicy() {
 
       {/* Модалка Allowlist ноды */}
       {ipsNode && (
-        <AllowlistDialog node={ipsNode} onClose={() => setIpsNode(null)} />
+        <AllowlistDialog
+          node={ipsNode}
+          inboundTag={ipsInbound}
+          onClose={() => { setIpsNode(null); setIpsInbound(null) }}
+        />
       )}
 
       <ConfirmDialog
@@ -427,7 +437,7 @@ function NodeCardView({
   invalidKeys: Set<string>
   onToggle: (port: number, on: boolean) => void
   onRule: (port: number, patch: Partial<DraftRule>) => void
-  onShowIps: () => void
+  onShowIps: (inboundTag?: string) => void
 }) {
   const { t } = useTranslation()
   const { formatTimeAgo } = useFormatters()
@@ -481,7 +491,13 @@ function NodeCardView({
               {t('cdnPolicy.node.noStatus')}
             </Badge>
           )}
-          <Button variant="secondary" size="sm" className="h-6 px-2 text-[11px]" onClick={onShowIps}>
+          <Button
+            variant="secondary"
+            size="sm"
+            className="h-6 px-2 text-[11px]"
+            onClick={() => onShowIps()}
+            title={t('cdnPolicy.node.ipsCountHint')}
+          >
             <Eye className="w-3 h-3 mr-1" />
             {t('cdnPolicy.node.ips', { count: totalClients })}
           </Button>
@@ -495,14 +511,21 @@ function NodeCardView({
         </div>
       ) : (
         <div className="overflow-x-auto">
-          <table className="w-full text-sm">
+          <table className="w-full table-fixed text-sm">
+            <colgroup>
+              <col style={{ width: '7%' }} />
+              <col style={{ width: '25%' }} />
+              <col style={{ width: '21%' }} />
+              <col style={{ width: '31%' }} />
+              <col style={{ width: '16%' }} />
+            </colgroup>
             <thead>
               <tr className="text-left text-[11px] text-muted-foreground">
-                <th className="w-7 pb-2"></th>
-                <th className="pb-2">{t('cdnPolicy.table.inbound')}</th>
+                <th className="w-7 px-2 pb-2"></th>
+                <th className="px-2 pb-2">{t('cdnPolicy.table.inbound')}</th>
                 <th className="pb-2">{t('cdnPolicy.table.mode')}</th>
                 <th className="pb-2">{t('cdnPolicy.table.rate')}</th>
-                <th className="pb-2">{t('cdnPolicy.table.clients')}</th>
+                <th className="pb-2 text-center">{t('cdnPolicy.table.clients')}</th>
               </tr>
             </thead>
             <tbody>
@@ -511,23 +534,24 @@ function NodeCardView({
                 const on = !!rule
                 const invalid = invalidKeys.has(`${node.node_uuid}:${inbound.port}`)
                 return (
-                  <tr key={inbound.port} className={cn('border-t border-[var(--glass-border)]/50', !on && 'opacity-45')}>
-                    <td className="py-2.5 pr-1">
+                  <tr key={inbound.port} className={cn('h-[76px] border-t border-[var(--glass-border)]/50', !on && 'bg-white/[0.015]')}>
+                    <td className="px-2 py-2.5">
                       <Checkbox
                         checked={on}
                         disabled={!canEdit}
                         onCheckedChange={(v) => onToggle(inbound.port, v === true)}
                         aria-label={inbound.tag}
+                        className="border-white/45 bg-dark-700 data-[state=unchecked]:border-dark-300 data-[state=unchecked]:bg-dark-700"
                       />
                     </td>
-                    <td className="py-2.5 pr-2">
-                      <span className="font-medium">{inbound.tag}</span>
-                      <Badge variant="outline" className="ml-1.5 font-mono text-[10px] px-1 py-0 h-4 text-primary-300 border-primary-500/30">
+                    <td className="px-2 py-2.5 pr-2">
+                      <span className="break-words font-medium">{inbound.tag}</span>
+                      <Badge variant="outline" className="ml-1.5 whitespace-nowrap font-mono text-[10px] px-1 py-0 h-4 text-primary-300 border-primary-500/30">
                         :{inbound.port}
                       </Badge>
                     </td>
                     <td className="py-2.5 pr-2">
-                      <div className="inline-flex rounded-md border border-[var(--glass-border)] p-0.5 bg-[var(--glass-bg)]">
+                      <div className="inline-flex min-w-0 rounded-md border border-[var(--glass-border)] bg-[var(--glass-bg)] p-0">
                         {(['shape', 'drop'] as const).map((mode) => (
                           <button
                             key={mode}
@@ -535,7 +559,7 @@ function NodeCardView({
                             disabled={!on || !canEdit}
                             onClick={() => onRule(inbound.port, { action: mode })}
                             className={cn(
-                              'px-2 py-0.5 rounded text-[11px] transition-colors',
+                              'whitespace-nowrap rounded px-2 py-0.5 text-[11px] transition-colors',
                               rule?.action === mode
                                 ? mode === 'drop'
                                   ? 'bg-red-600 text-white'
@@ -550,10 +574,12 @@ function NodeCardView({
                     </td>
                     <td className="py-2.5 pr-2">
                       {rule?.action === 'drop' ? (
-                        <span className="text-xs text-muted-foreground italic">{t('cdnPolicy.rate.dropNote')}</span>
+                        <div className="flex h-[56px] min-w-0 items-center">
+                          <span className="break-words text-xs text-muted-foreground italic">{t('cdnPolicy.rate.dropNote')}</span>
+                        </div>
                       ) : (
-                        <div>
-                          <div className="flex items-center gap-1.5">
+                        <div className="flex h-[56px] min-w-0 flex-col justify-center">
+                          <div className="flex min-w-0 items-center gap-1">
                             <Input
                               type="number"
                               min={MIN_RATE}
@@ -572,13 +598,13 @@ function NodeCardView({
                             </span>
                           </div>
                           {on && canEdit && (
-                            <div className="flex gap-1 mt-1">
+                            <div className="mt-1 flex gap-1">
                               {RATE_PRESETS.map((v) => (
                                 <button
                                   key={v}
                                   type="button"
                                   onClick={() => onRule(inbound.port, { rate: String(v) })}
-                                  className="text-[10px] px-1.5 py-0.5 rounded bg-dark-600 text-dark-200 hover:bg-dark-500 hover:text-white transition-colors"
+                                  className="rounded bg-dark-600 px-1.5 py-0.5 text-[10px] text-dark-200 transition-colors hover:bg-dark-500 hover:text-white"
                                 >
                                   {v >= 1024 ? `${v / 1024}M` : v}
                                 </button>
@@ -588,10 +614,18 @@ function NodeCardView({
                         </div>
                       )}
                     </td>
-                    <td className="py-2.5">
-                      <Badge variant="secondary" className="text-[10px] font-mono">
+                    <td className="py-2.5 pr-2 text-center">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        disabled={inbound.clients === 0}
+                        className="h-7 whitespace-nowrap px-1 text-[10px] font-mono text-primary-200 hover:text-white"
+                        onClick={() => onShowIps(inbound.tag)}
+                        title={t('cdnPolicy.table.clientsHint', { inbound: inbound.tag })}
+                      >
                         {t('cdnPolicy.clientsBadge', { count: inbound.clients })}
-                      </Badge>
+                      </Button>
                     </td>
                   </tr>
                 )
@@ -606,9 +640,14 @@ function NodeCardView({
 
 // ── Модалка Allowlist ноды ───────────────────────────────────────
 
-function AllowlistDialog({ node, onClose }: { node: CdnNode; onClose: () => void }) {
+function AllowlistDialog({
+  node, inboundTag, onClose,
+}: { node: CdnNode; inboundTag: string | null; onClose: () => void }) {
   const { t } = useTranslation()
+  const canViewUsers = useHasPermission('users', 'view')
   const [filter, setFilter] = useState('')
+  const [sortKey, setSortKey] = useState<'ip' | 'label' | 'inbound' | 'clients' | 'action'>('ip')
+  const [sortDirection, setSortDirection] = useState<'asc' | 'desc'>('asc')
 
   const { data, isLoading } = useQuery({
     queryKey: ['cdn-policy-ips', node.node_uuid],
@@ -617,17 +656,74 @@ function AllowlistDialog({ node, onClose }: { node: CdnNode; onClose: () => void
 
   const q = filter.trim().toLowerCase()
   const rows = (data?.ips ?? []).filter((r) =>
-    !q || r.ip.includes(q) || r.label?.includes(q) || r.inbound.toLowerCase().includes(q))
+    (!inboundTag || r.inbound === inboundTag) && (
+      !q || r.ip.includes(q) || r.label?.includes(q) || r.inbound.toLowerCase().includes(q) ||
+      (r.clients ?? []).some((client) =>
+        client.username?.toLowerCase().includes(q) || client.short_uuid?.toLowerCase().includes(q))
+    ))
+  const sortedRows = [...rows].sort((a, b) => {
+    const value = (row: typeof a) => {
+      if (sortKey === 'action') return row.in_allowlist
+        ? `${row.action || 'none'} ${row.rate_kbit || 0}`
+        : row.class
+      if (sortKey === 'clients') {
+        return (row.clients ?? []).map((client) => client.username || client.short_uuid || client.uuid).join(' ')
+          || String(row.client_count ?? 0)
+      }
+      return row[sortKey] || ''
+    }
+    const comparison = value(a).localeCompare(value(b), undefined, { numeric: true, sensitivity: 'base' })
+    return sortDirection === 'asc' ? comparison : -comparison
+  })
+
+  const changeSort = (key: typeof sortKey) => {
+    if (sortKey === key) setSortDirection((direction) => direction === 'asc' ? 'desc' : 'asc')
+    else {
+      setSortKey(key)
+      setSortDirection('asc')
+    }
+  }
+
+  const sortIcon = (key: typeof sortKey) => sortKey !== key
+    ? <ArrowUpDown className="w-3 h-3 opacity-50" />
+    : sortDirection === 'asc'
+      ? <ArrowUp className="w-3 h-3" />
+      : <ArrowDown className="w-3 h-3" />
+
+  const sortButton = (key: typeof sortKey, label: string) => (
+    <button
+      type="button"
+      onClick={() => changeSort(key)}
+      className={cn(
+        'inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] border transition-colors',
+        sortKey === key
+          ? 'border-primary-500/40 bg-primary-500/10 text-primary-200'
+          : 'border-[var(--glass-border)] text-muted-foreground hover:text-white',
+      )}
+      aria-pressed={sortKey === key}
+    >
+      {label}{sortIcon(key)}
+    </button>
+  )
 
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="sm:max-w-2xl max-h-[80vh] flex flex-col">
+      <DialogContent className="w-[calc(100%-1rem)] sm:max-w-2xl max-h-[85dvh] flex flex-col overflow-hidden">
         <DialogHeader>
           <DialogTitle className="text-base">
-            {t('cdnPolicy.ips.title', { name: node.name || node.node_uuid, count: data?.counts.non_mobile ?? 0 })}
+            {inboundTag
+              ? t('cdnPolicy.ips.inboundTitle', {
+                name: node.name || node.node_uuid,
+                inbound: inboundTag,
+                count: rows.filter((row) => row.in_allowlist).length,
+              })
+              : t('cdnPolicy.ips.title', {
+                name: node.name || node.node_uuid,
+                count: rows.filter((row) => row.in_allowlist).length,
+              })}
           </DialogTitle>
-          <DialogDescription className="sr-only">
-            {t('cdnPolicy.ips.title', { name: '', count: 0 })}
+          <DialogDescription className="text-xs leading-relaxed">
+            {t('cdnPolicy.ips.description')}
           </DialogDescription>
         </DialogHeader>
 
@@ -641,48 +737,158 @@ function AllowlistDialog({ node, onClose }: { node: CdnNode; onClose: () => void
           />
         </div>
 
-        <div className="flex-1 overflow-y-auto -mx-1 px-1">
+        {!isLoading && data && (
+          <p className="text-[11px] text-dark-300">
+            {t('cdnPolicy.ips.summary', {
+              total: rows.length,
+              nonMobile: rows.filter((row) => row.class === 'non_mobile').length,
+              mobile: rows.filter((row) => row.class === 'mobile').length,
+              unknown: rows.filter((row) => row.class === 'unknown').length,
+            })}
+          </p>
+        )}
+
+        <div className="flex flex-wrap gap-1.5 sm:hidden" aria-label={t('cdnPolicy.ips.sortBy')}>
+          {sortButton('ip', t('cdnPolicy.ips.colIp'))}
+          {sortButton('label', t('cdnPolicy.ips.colLabel'))}
+          {sortButton('inbound', t('cdnPolicy.ips.colInbound'))}
+          {sortButton('clients', t('cdnPolicy.ips.colClients'))}
+          {sortButton('action', t('cdnPolicy.ips.colAction'))}
+        </div>
+
+        <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden -mx-1 px-1">
           {isLoading ? (
             <Skeleton className="h-40 w-full" />
-          ) : rows.length === 0 ? (
+          ) : sortedRows.length === 0 ? (
             <p className="py-8 text-center text-sm text-muted-foreground">{t('cdnPolicy.ips.empty')}</p>
           ) : (
-            <table className="w-full text-sm">
-              <thead>
+            <>
+            <table className="hidden sm:table w-full table-fixed text-sm">
+              <thead className="sticky top-0 z-10 bg-[var(--surface-dropdown)]">
                 <tr className="text-left text-[11px] text-muted-foreground border-b border-[var(--glass-border)]">
-                  <th className="px-2 py-1.5">{t('cdnPolicy.ips.colIp')}</th>
-                  <th className="px-2 py-1.5">{t('cdnPolicy.ips.colLabel')}</th>
-                  <th className="px-2 py-1.5">{t('cdnPolicy.ips.colInbound')}</th>
-                  <th className="px-2 py-1.5">{t('cdnPolicy.ips.colAction')}</th>
+                  {(['ip', 'label', 'inbound', 'clients', 'action'] as const).map((key) => (
+                    <th
+                      key={key}
+                      className="px-2 py-1.5"
+                      aria-sort={sortKey === key ? sortDirection === 'asc' ? 'ascending' : 'descending' : 'none'}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => changeSort(key)}
+                        className="inline-flex items-center gap-1 hover:text-white"
+                      >
+                        {t(`cdnPolicy.ips.col${key[0].toUpperCase()}${key.slice(1)}`)}
+                        {sortIcon(key)}
+                      </button>
+                    </th>
+                  ))}
                 </tr>
               </thead>
               <tbody>
-                {rows.map((r, i) => (
+                {sortedRows.map((r, i) => (
                   <tr key={`${r.ip}:${r.inbound}:${i}`} className="border-b border-[var(--glass-border)]/50">
-                    <td className="px-2 py-1.5 font-mono text-xs">{r.ip}</td>
-                    <td className="px-2 py-1.5 font-mono text-xs text-dark-300">{r.label || '—'}</td>
-                    <td className="px-2 py-1.5 text-xs">{r.inbound}</td>
-                    <td className="px-2 py-1.5">
+                    <td className="break-all px-2 py-1.5 font-mono text-xs">{r.ip}</td>
+                    <td className="break-all px-2 py-1.5 font-mono text-xs text-dark-300">{r.label || '—'}</td>
+                    <td className="break-words px-2 py-1.5 text-xs">{r.inbound}</td>
+                    <td className="break-words px-2 py-1.5 text-xs">
+                      {(r.clients ?? []).length === 0 ? (
+                        r.client_count ? (
+                          <span className="text-dark-300">
+                            {t('cdnPolicy.ips.clientCount', { count: r.client_count })}
+                          </span>
+                        ) : <span className="text-dark-300">—</span>
+                      ) : (
+                        <div className="flex flex-wrap gap-x-2 gap-y-1">
+                          {(r.clients ?? []).map((client) => {
+                            const label = client.username || client.short_uuid || client.uuid.slice(0, 8)
+                            return canViewUsers ? (
+                              <Link
+                                key={client.uuid}
+                                to={`/users/${client.uuid}`}
+                                className="text-primary-300 hover:text-primary-100 hover:underline"
+                                title={client.short_uuid || client.uuid}
+                              >
+                                {label}
+                              </Link>
+                            ) : (
+                              <span key={client.uuid} title={client.short_uuid || client.uuid}>
+                                {label}
+                              </span>
+                            )
+                          })}
+                        </div>
+                      )}
+                    </td>
+                    <td className="px-2 py-1.5 text-right">
                       {!r.in_allowlist ? (
-                        <Badge variant="secondary" className="text-[10px]">
+                        <Badge variant="secondary" className="whitespace-nowrap text-[9px] px-1.5">
                           {t(`cdnPolicy.ips.class.${r.class}`)}
                         </Badge>
                       ) : r.action === 'drop' ? (
-                        <Badge variant="outline" className="border-red-500/40 bg-red-500/10 text-red-300 text-[10px]">
+                        <Badge variant="outline" className="whitespace-nowrap border-red-500/40 bg-red-500/10 text-red-300 text-[9px] px-1.5">
                           {t('cdnPolicy.ips.actionDrop')}
                         </Badge>
                       ) : r.action === 'shape' ? (
-                        <Badge variant="outline" className="border-primary-500/40 bg-primary-500/10 text-primary-300 text-[10px]">
+                        <Badge variant="outline" className="whitespace-nowrap border-primary-500/40 bg-primary-500/10 text-primary-300 text-[9px] px-1.5">
                           {t('cdnPolicy.ips.actionShape', { rate: r.rate_kbit })}
                         </Badge>
                       ) : (
-                        <Badge variant="secondary" className="text-[10px]">{t('cdnPolicy.ips.noRule')}</Badge>
+                        <Badge variant="secondary" className="whitespace-nowrap text-[9px] px-1.5">{t('cdnPolicy.ips.noRule')}</Badge>
                       )}
                     </td>
                   </tr>
                 ))}
               </tbody>
             </table>
+            <div className="space-y-2 sm:hidden">
+              {sortedRows.map((r, i) => (
+                <div key={`${r.ip}:${r.inbound}:${i}`} className="rounded-md border border-[var(--glass-border)] p-2.5 space-y-2">
+                  <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 gap-y-1">
+                    <span className="text-[10px] text-dark-300">{t('cdnPolicy.ips.colIp')}</span>
+                    <span className="text-[10px] text-dark-300">{t('cdnPolicy.ips.colInbound')}</span>
+                    <span className="min-w-0 break-all font-mono text-xs">{r.ip}</span>
+                    <span className="max-w-32 break-words text-right text-xs">{r.inbound}</span>
+                    <span className="text-[10px] text-dark-300">{t('cdnPolicy.ips.colLabel')}</span>
+                    <span className="text-[10px] text-dark-300">{t('cdnPolicy.ips.colClients')}</span>
+                    <span className="min-w-0 break-all font-mono text-[11px] text-dark-300">{r.label || '—'}</span>
+                    <span className="min-w-0 break-words text-right text-xs">
+                      {(r.clients ?? []).length === 0
+                        ? r.client_count
+                          ? t('cdnPolicy.ips.clientCount', { count: r.client_count })
+                          : '—'
+                        : (r.clients ?? []).map((client) => (
+                        <span key={client.uuid} className="block">
+                          {canViewUsers ? (
+                            <Link to={`/users/${client.uuid}`} className="text-primary-300 hover:underline">
+                              {client.username || client.short_uuid || client.uuid.slice(0, 8)}
+                            </Link>
+                          ) : (client.username || client.short_uuid || client.uuid.slice(0, 8))}
+                        </span>
+                      ))}
+                    </span>
+                    <span className="text-[10px] text-dark-300">{t('cdnPolicy.ips.colAction')}</span>
+                    <span className="text-right">
+                      {!r.in_allowlist ? (
+                        <Badge variant="secondary" className="whitespace-nowrap text-[9px] px-1.5">
+                          {t(`cdnPolicy.ips.class.${r.class}`)}
+                        </Badge>
+                      ) : r.action === 'drop' ? (
+                        <Badge variant="outline" className="whitespace-nowrap border-red-500/40 bg-red-500/10 text-red-300 text-[9px] px-1.5">
+                          {t('cdnPolicy.ips.actionDrop')}
+                        </Badge>
+                      ) : r.action === 'shape' ? (
+                        <Badge variant="outline" className="whitespace-nowrap border-primary-500/40 bg-primary-500/10 text-primary-300 text-[9px] px-1.5">
+                          {t('cdnPolicy.ips.actionShape', { rate: r.rate_kbit })}
+                        </Badge>
+                      ) : (
+                        <Badge variant="secondary" className="whitespace-nowrap text-[9px] px-1.5">{t('cdnPolicy.ips.noRule')}</Badge>
+                      )}
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
+            </>
           )}
         </div>
 

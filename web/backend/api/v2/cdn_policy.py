@@ -215,9 +215,25 @@ async def get_node_ips(
     if not await check_access(admin, "node", node_uuid, "view"):
         raise api_error(403, E.FORBIDDEN)
     from shared.geoip import CLASS_MOBILE, CLASS_NON_MOBILE, CLASS_UNKNOWN, classify_mobile_ips
-    from web.backend.api.v2.collector import cdn_live_ips
+    from web.backend.core.api_helper import fetch_nodes_from_api
+    from web.backend.api.v2.collector import cdn_live_ips, cdn_live_user_ids
 
-    live = cdn_live_ips().get(node_uuid, {})
+    nodes = await fetch_nodes_from_api()
+    node = next(
+        (n for n in nodes if str(n.get("uuid") or n.get("nodeUuid") or "") == node_uuid),
+        None,
+    )
+    cdn_tags = {inbound["tag"] for inbound in cdn_policy.cdn_inbounds(node)} if node else set()
+    live = {
+        tag: ips
+        for tag, ips in cdn_live_ips().get(node_uuid, {}).items()
+        if tag in cdn_tags
+    }
+    live_user_ids = {
+        tag: ips
+        for tag, ips in cdn_live_user_ids().get(node_uuid, {}).items()
+        if tag in cdn_tags
+    }
     ips = sorted({ip for tag_ips in live.values() for ip in tag_ips})
     # Карточке можно классифицировать щедрее тика: окно открывается редко
     classes = await classify_mobile_ips(ips, max_lookups=100)
@@ -227,6 +243,20 @@ async def get_node_ips(
         if entry["node_uuid"] == node_uuid:
             configured = {i["tag"]: i for i in entry["inbounds"]}
             break
+
+    from shared.database import db_service
+    user_uuids = sorted({
+        user_uuid
+        for inbound_ips in live_user_ids.values()
+        for client_ids in inbound_ips.values()
+        for user_uuid in client_ids
+    })
+    can_view_users = (
+        admin.account_id is None
+        or admin.role == "superadmin"
+        or admin.has_permission("users", "view")
+    )
+    user_labels = await db_service.get_user_labels_by_uuids(user_uuids) if can_view_users else {}
 
     rows = []
     for tag, tag_ips in live.items():
@@ -241,6 +271,16 @@ async def get_node_ips(
                 "in_allowlist": cls == CLASS_NON_MOBILE,
                 "action": inbound["action"] if inbound else None,
                 "rate_kbit": inbound.get("rate_kbit") if inbound else None,
+                "clients": [
+                    {
+                        "uuid": user_uuid,
+                        "username": user_labels.get(user_uuid, {}).get("username"),
+                        "short_uuid": user_labels.get(user_uuid, {}).get("short_uuid"),
+                    }
+                    for user_uuid in live_user_ids.get(tag, {}).get(ip, [])
+                    if can_view_users
+                ],
+                "client_count": len(live_user_ids.get(tag, {}).get(ip, [])),
             })
     return {"node_uuid": node_uuid, "ips": rows,
             "counts": {"mobile": sum(1 for r in rows if r["class"] == CLASS_MOBILE),
