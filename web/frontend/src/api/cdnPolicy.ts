@@ -70,6 +70,14 @@ export interface CdnIpRow {
   in_allowlist: boolean
   action: CdnAction | null
   rate_kbit: number | null
+  clients?: CdnIpClient[]
+  client_count?: number
+}
+
+export interface CdnIpClient {
+  uuid: string
+  username: string | null
+  short_uuid: string | null
 }
 
 export interface CdnNodeIps {

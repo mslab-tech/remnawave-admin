@@ -6935,13 +6935,15 @@
       "noStatus": "CDN: no data",
       "queueLag": "Queue anomaly (+{{lag}} s)",
       "ips": "IPs ({{count}})",
+      "ipsCountHint": "Active records on CDN inbounds in the last 5 minutes; the same IP on different inbounds is counted separately.",
       "lockedHint": "Agent update to {{version}}+ required: this version does not support the set_cdn_policy command and traffic marking on lo."
     },
     "table": {
       "inbound": "Inbound / Port",
       "mode": "Mode",
       "rate": "Speed limit",
-      "clients": "Clients"
+      "clients": "Clients",
+      "clientsHint": "Show active IPs and clients for this inbound"
     },
     "mode": {
       "shape": "Shape",
@@ -6953,13 +6955,19 @@
       "dropNote": "TCP RST blocking"
     },
     "ips": {
-      "title": "{{name}} — Allowlist ({{count}} IPv4)",
+      "title": "{{name}} — non-mobile Allowlist records: {{count}}",
+      "inboundTitle": "{{name}} · {{inbound}} — non-mobile records: {{count}}",
+      "description": "These addresses come from agent reports of connections to CDN inbounds during the last 5 minutes. Only confirmed non-mobile IPv4 addresses enter the allowlist; mobile, unknown, and IPv6 addresses are shown for information and are not limited. Each row is an IP/inbound pair, so one IP may appear more than once if it used multiple inbounds. An address disappears after 5 minutes without new activity.",
+      "summary": "Records: {{total}} · allowlisted: {{nonMobile}} · mobile: {{mobile}} · unknown: {{unknown}}",
+      "sortBy": "Sort IPs by column",
       "search": "Filter by IPv4 or fd00:1::... label",
-      "empty": "No active non-mobile IPs in the last 5 minutes",
+      "empty": "No active IPs on CDN inbounds in the last 5 minutes",
       "colIp": "Real IPv4",
       "colLabel": "IPv6 label on lo",
       "colInbound": "Inbound",
+      "colClients": "Clients",
       "colAction": "Action",
+      "clientCount": "Matched clients: {{count}}",
       "actionShape": "Shape {{rate}} kbit/s",
       "actionDrop": "Drop (TCP RST)",
       "noRule": "No rule",
