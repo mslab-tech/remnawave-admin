@@ -951,7 +951,7 @@ class CommandRunner:
                 skipped_rules, skipped_clients,
             )
 
-        if rules and clients:
+        if rules or clients:
             output, exit_code = await self._apply_cdn_state(rules, clients)
         else:
             # Пустая политика снимает всё один раз; повторные пустые тики —

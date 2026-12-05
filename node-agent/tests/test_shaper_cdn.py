@@ -432,6 +432,17 @@ class TestCdnCommand:
         assert state["active"] is True and state["rules"] == 1 and state["clients"] == 1
 
     @pytest.mark.asyncio
+    async def test_rules_without_clients_are_kept(self):
+        r = cdn_runner()
+        await r._set_cdn_policy({**CDN_MSG, "clients": []})
+
+        assert r._run_hostnet.await_count == 1
+        assert r._cdn_rules == {4444: ("shape", 1024)}
+        assert r._cdn_clients == set()
+        state = json.loads(r._send.await_args.args[0]["output"])
+        assert state["active"] is False and state["rules"] == 1 and state["clients"] == 0
+
+    @pytest.mark.asyncio
     async def test_same_policy_does_nothing(self):
         """Панель шлёт политику каждый тик; переустановка сбросила бы
         состояния клиентов в картах."""
