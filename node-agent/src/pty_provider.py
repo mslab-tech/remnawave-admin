@@ -17,24 +17,24 @@ from typing import Callable, Awaitable, Optional
 
 logger = logging.getLogger(__name__)
 
+_PTY_CHILD_PIDS: set[int] = set()
+
 
 def _install_sigchld_handler() -> None:
-    """Install a SIGCHLD handler that reaps zombie children.
+    """Reap only children created by pty.fork().
 
-    Without this, children forked via pty.fork() become zombies until
-    explicitly waited.  The default asyncio child-watcher only tracks
-    children started through asyncio.create_subprocess_*, so manually
-    forked children would accumulate as zombies and may interfere with
-    the event loop's signal handling on rapid fork/kill cycles.
+    Reaping arbitrary children here races with asyncio's subprocess watcher,
+    which owns the children started through asyncio.create_subprocess_*.
     """
     def _reap_children(signum, frame):  # noqa: ARG001
-        while True:
+        for child_pid in tuple(_PTY_CHILD_PIDS):
             try:
-                pid, _ = os.waitpid(-1, os.WNOHANG)
-                if pid == 0:
-                    break
+                reaped_pid, _ = os.waitpid(child_pid, os.WNOHANG)
             except ChildProcessError:
-                break
+                _PTY_CHILD_PIDS.discard(child_pid)
+            else:
+                if reaped_pid == child_pid:
+                    _PTY_CHILD_PIDS.discard(child_pid)
 
     signal.signal(signal.SIGCHLD, _reap_children)
 
@@ -144,6 +144,7 @@ class PTYSession:
             # ── Parent process ────────────────────────────────
             self._master_fd = master_fd
             self._pid = child_pid
+            _PTY_CHILD_PIDS.add(child_pid)
             self._running = True
 
             # Set initial terminal size on the master side
@@ -213,9 +214,11 @@ class PTYSession:
                     pass
                 # SIGCHLD handler will reap; also try here for completeness
                 try:
-                    os.waitpid(self._pid, os.WNOHANG)
+                    reaped_pid, _ = os.waitpid(self._pid, os.WNOHANG)
+                    if reaped_pid == self._pid:
+                        _PTY_CHILD_PIDS.discard(self._pid)
                 except ChildProcessError:
-                    pass  # Already reaped by SIGCHLD handler
+                    _PTY_CHILD_PIDS.discard(self._pid)
             except (ProcessLookupError, ChildProcessError):
                 pass
             self._pid = None
