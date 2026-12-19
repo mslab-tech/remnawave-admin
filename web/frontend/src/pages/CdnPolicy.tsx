@@ -9,7 +9,7 @@
  * со страницы с несохранёнными правками перехватывается beforeunload.
  * Мутации — под правом nodes:edit.
  */
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { useTranslation } from 'react-i18next'
 import { Link } from 'react-router-dom'
@@ -232,21 +232,25 @@ export default function CdnPolicy() {
           </label>
           <Button
             variant="secondary"
+            aria-label={t('cdnPolicy.syncNow')}
             disabled={!canEdit || sync.isPending}
             onClick={() => sync.mutate()}
+            className="h-10 w-10 shrink-0 p-0 sm:h-9 sm:w-auto sm:px-3"
           >
             {sync.isPending
-              ? <Loader2 className="w-4 h-4 mr-2 animate-spin" />
-              : <RefreshCw className="w-4 h-4 mr-2" />}
+              ? <Loader2 className="w-4 h-4 sm:mr-2 animate-spin" />
+              : <RefreshCw className="w-4 h-4 sm:mr-2" />}
             <span className="hidden sm:inline">{t('cdnPolicy.syncNow')}</span>
           </Button>
           <Button
+            aria-label={t('cdnPolicy.save')}
             disabled={!canEdit || !dirty || invalidKeys.size > 0 || save.isPending}
             onClick={() => save.mutate()}
+            className="h-10 w-10 shrink-0 p-0 sm:h-9 sm:w-auto sm:px-3"
           >
             {save.isPending
-              ? <Loader2 className="w-4 h-4 mr-2 animate-spin" />
-              : <Save className="w-4 h-4 mr-2" />}
+              ? <Loader2 className="w-4 h-4 sm:mr-2 animate-spin" />
+              : <Save className="w-4 h-4 sm:mr-2" />}
             <span className="hidden sm:inline">{t('cdnPolicy.save')}</span>
           </Button>
         </div>
@@ -510,7 +514,110 @@ function NodeCardView({
           <p>{t('cdnPolicy.node.lockedHint', { version: node.agent.min_version })}</p>
         </div>
       ) : (
-        <div className="overflow-x-auto">
+        <>
+        <div className="space-y-2 sm:hidden">
+          {node.inbounds.map((inbound) => {
+            const rule = rules[inbound.port]
+            const on = !!rule
+            const invalid = invalidKeys.has(`${node.node_uuid}:${inbound.port}`)
+            return (
+              <div key={inbound.port} className={cn('rounded-md border border-[var(--glass-border)] p-3 space-y-3', !on && 'bg-white/[0.015]')}>
+                <div className="flex min-w-0 items-start gap-2.5">
+                  <Checkbox
+                    checked={on}
+                    disabled={!canEdit}
+                    onCheckedChange={(v) => onToggle(inbound.port, v === true)}
+                    aria-label={inbound.tag}
+                    className="mt-0.5 shrink-0 border-white/45 bg-dark-700 data-[state=unchecked]:border-dark-300 data-[state=unchecked]:bg-dark-700"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="break-words font-medium text-sm">{inbound.tag}</div>
+                    <Badge variant="outline" className="mt-1 whitespace-nowrap font-mono text-[10px] px-1 py-0 h-4 text-primary-300 border-primary-500/30">
+                      :{inbound.port}
+                    </Badge>
+                  </div>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    disabled={inbound.clients === 0}
+                    className="h-7 shrink-0 px-1 text-[10px] font-mono text-primary-200 hover:text-white"
+                    onClick={() => onShowIps(inbound.tag)}
+                    title={t('cdnPolicy.table.clientsHint', { inbound: inbound.tag })}
+                  >
+                    {t('cdnPolicy.clientsBadge', { count: inbound.clients })}
+                  </Button>
+                </div>
+
+                <div>
+                  <div className="mb-1 text-[10px] text-dark-300">{t('cdnPolicy.table.mode')}</div>
+                  <div className="flex rounded-md border border-[var(--glass-border)] bg-[var(--glass-bg)] p-0.5">
+                    {(['shape', 'drop'] as const).map((mode) => (
+                      <button
+                        key={mode}
+                        type="button"
+                        disabled={!on || !canEdit}
+                        onClick={() => onRule(inbound.port, { action: mode })}
+                        className={cn(
+                          'flex-1 whitespace-nowrap rounded px-2 py-1 text-xs transition-colors',
+                          rule?.action === mode
+                            ? mode === 'drop' ? 'bg-red-600 text-white' : 'bg-primary-500 text-white'
+                            : 'text-muted-foreground hover:text-white',
+                        )}
+                      >
+                        {t(`cdnPolicy.mode.${mode}`)}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <div className="mb-1 text-[10px] text-dark-300">{t('cdnPolicy.table.rate')}</div>
+                  {rule?.action === 'drop' ? (
+                    <p className="text-xs text-muted-foreground italic">{t('cdnPolicy.rate.dropNote')}</p>
+                  ) : (
+                    <>
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <Input
+                          type="number"
+                          min={MIN_RATE}
+                          max={MAX_RATE}
+                          value={rule?.rate ?? ''}
+                          disabled={!on || !canEdit}
+                          onChange={(e) => onRule(inbound.port, { rate: e.target.value })}
+                          className={cn(
+                            'h-8 w-24 shrink-0 font-mono text-sm',
+                            invalid && 'border-red-500 focus-visible:ring-red-500',
+                          )}
+                        />
+                        <span className="whitespace-nowrap text-xs text-muted-foreground">{t('cdnPolicy.rate.unit')}</span>
+                        <span className="whitespace-nowrap text-[11px] text-dark-300">
+                          ({((Number(rule?.rate) || 0) / 1024).toFixed(1)} {t('cdnPolicy.rate.unitM')})
+                        </span>
+                      </div>
+                      {on && canEdit && (
+                        <div className="mt-2 flex flex-wrap gap-1">
+                          {RATE_PRESETS.map((v) => (
+                            <button
+                              key={v}
+                              type="button"
+                              onClick={() => onRule(inbound.port, { rate: String(v) })}
+                              className="rounded bg-dark-600 px-2 py-1 text-[10px] text-dark-200 transition-colors hover:bg-dark-500 hover:text-white"
+                            >
+                              {v >= 1024 ? `${v / 1024}M` : v}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              </div>
+            )
+          })}
+        </div>
+
+        <div className="hidden overflow-x-auto sm:block">
           <table className="w-full table-fixed text-sm">
             <colgroup>
               <col style={{ width: '7%' }} />
@@ -633,6 +740,7 @@ function NodeCardView({
             </tbody>
           </table>
         </div>
+        </>
       )}
     </Card>
   )
@@ -645,6 +753,7 @@ function AllowlistDialog({
 }: { node: CdnNode; inboundTag: string | null; onClose: () => void }) {
   const { t } = useTranslation()
   const canViewUsers = useHasPermission('users', 'view')
+  const titleRef = useRef<HTMLHeadingElement>(null)
   const [filter, setFilter] = useState('')
   const [sortKey, setSortKey] = useState<'ip' | 'label' | 'inbound' | 'clients' | 'action'>('ip')
   const [sortDirection, setSortDirection] = useState<'asc' | 'desc'>('asc')
@@ -708,9 +817,15 @@ function AllowlistDialog({
 
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="w-[calc(100%-1rem)] sm:max-w-2xl max-h-[85dvh] flex flex-col overflow-hidden">
+      <DialogContent
+        onOpenAutoFocus={(event) => {
+          event.preventDefault()
+          titleRef.current?.focus()
+        }}
+        className="inset-0 h-[100dvh] max-h-[100dvh] w-full max-w-none rounded-none p-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] sm:inset-auto sm:left-1/2 sm:top-1/2 sm:h-auto sm:max-h-[85dvh] sm:w-[calc(100%-2rem)] sm:max-w-2xl sm:-translate-x-1/2 sm:-translate-y-1/2 sm:rounded-lg sm:p-6"
+      >
         <DialogHeader>
-          <DialogTitle className="text-base">
+          <DialogTitle ref={titleRef} tabIndex={-1} className="text-base focus:outline-none">
             {inboundTag
               ? t('cdnPolicy.ips.inboundTitle', {
                 name: node.name || node.node_uuid,
